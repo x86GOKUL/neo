@@ -98,6 +98,27 @@ Milestone 4, polish:
 - **Release zip:** `tools\package_llm.ps1` builds and writes
   `dist\BRUTE-LLM-<date>-win-x64.zip` (about 1 MB: the static .exe, a README, `models\`).
 
+**Milestone 5: chat polish and fixes**
+
+- **Rich replies:** Markdown via Neo's new text engine (headings, lists, tables, code blocks
+  with COPY, links that open in the browser, emoji and Chinese/Japanese/Korean). Any text can
+  be selected with the mouse and copied (Ctrl+C or right-click); each reply has a COPY button.
+- **Chat SETTINGS:** system prompt and temperature, saved. EDIT takes your last message back
+  to fix and resend; REGENERATE asks again.
+- **Gated models:** TOKEN in FIND MODELS stores a Hugging Face read token, encrypted for your
+  Windows account (DPAPI) and sent to huggingface.co only.
+- **Downloads survive restarts:** a paused download comes back as PAUSED, ready to RESUME.
+- **llama.cpp updates:** checked once per start. UPDATE unpacks the new build next to the old
+  one and swaps it in when no model is loaded.
+- **Exact fit:** sizes come from the GGUF tensor table (what goes to the GPU, what stays in
+  RAM). Overhead was measured with nvidia-smi on llama.cpp b13171: predictions are within 1%
+  for full and partial offload (they were 15% high). MoE models can keep their experts in
+  system RAM (`--cpu-moe`), and AUTO picks that when it's what fits.
+
+Not done yet: emoji are drawn in one color (color emoji need FreeType); the Vulkan and CPU
+runtime builds and the update swap have unit tests but haven't run on real hardware here;
+the fit overhead was measured on one NVIDIA GPU with Qwen2.5 models.
+
 Setup: run the app and press DOWNLOAD RUNTIME, or unpack llama.cpp's Windows build (`llama-<build>-bin-win-cuda-<ver>-x64.zip` plus the
 matching `cudart-...zip`) into `runtime\`, and put `.gguf` models in `models\`, both next to
 the .exe or its parent folder. Neither folder is part of the source.
@@ -172,6 +193,9 @@ GUI toolkit.
 include/neo/neo_core.h    The look: theme, Painter interface, one draw function per widget
 src/neo_core.cpp          Plain C++17, no dependencies
 
+include/neo/neo_text.h    Rich text: Markdown layout, hit testing, selection drawing
+src/neo_text.cpp
+
 include/neo/neo_imgui.h   Adapter for Dear ImGui (1.92+)
 src/neo_imgui.cpp         Uses only ImGui's public API, so it works with any ImGui backend
 
@@ -208,7 +232,23 @@ Widgets return `true` when clicked or changed, just like ImGui. They work alongs
 
 Available: `Button`, `Checkbox`, `RadioButton`, `Toggle`, `SliderFloat`, `SliderInt`, `Knob`,
 `ProgressBar`, `InputText`, `BeginCard`/`EndCard` (nestable), `Badge`, `Heading`, `Divider`,
-`BeginDisabled`/`EndDisabled`.
+`BeginDisabled`/`EndDisabled`, `Markdown`.
+
+### Rich text
+
+```cpp
+ui::LoadWindowsFonts();   // Windows: Segoe UI + Consolas, with emoji and CJK merged in
+// or: ui::SetFonts(ui::FontSet{body, heading, text, textBold, textItalic, textBoldItalic, mono});
+
+std::string link = ui::Markdown("##reply", text, width);  // returns a clicked link, or ""
+```
+
+`Markdown` handles what chat models write: headings, **bold**, *italic*, ~~strike~~, `code`,
+fenced code blocks (with a COPY button), lists, quotes, rules, tables and links. Text can be
+selected with the mouse (double-click for a word) and copied with Ctrl+C or the right-click
+menu. Layouts are cached per id, so it's cheap every frame, even while text streams in. Set
+`TextStyle::markdown = false` for plain, selectable text. The layout itself
+(`neo::layoutMarkdown`) is in the core and draws through any `Painter`.
 
 ### Theming
 
@@ -278,4 +318,7 @@ building its own copy.
   (ImGui's public API has no clean way to take the arrow keys from navigation).
 - Only the Dear ImGui adapter exists so far. The demo is Windows-only, but the core and the
   ImGui adapter are standard C++17 with no platform code.
+- `Markdown` needs ImGui built with `IMGUI_USE_WCHAR32` for emoji (the CMake build sets it),
+  and draws emoji in one color. Right-to-left scripts and complex shaping (such as Devanagari
+  conjuncts) aren't supported, as in ImGui itself.
 - Tested with Dear ImGui 1.93.1 and MinGW-w64 GCC 15.2 on Windows 11.

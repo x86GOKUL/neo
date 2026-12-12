@@ -5,6 +5,7 @@
 // Part 2 runs real Dear ImGui frames headlessly and feeds simulated mouse and
 // keyboard input to the neo::imgui widgets.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -14,6 +15,7 @@
 #include "imgui.h"
 #include "neo/neo_core.h"
 #include "neo/neo_imgui.h"
+#include "neo/neo_text.h"
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -360,8 +362,103 @@ static void testImGui() {
     ImGui::DestroyContext();
 }
 
+// ---------------------------------------------------------------------------
+// Part 3: rich text (Markdown layout, hit testing)
+// ---------------------------------------------------------------------------
+
+struct MonoPainter : neo::Painter {  // every character is size/2 wide
+    void fillRect(const neo::Rect&, neo::Color, float) override {}
+    void strokeRect(const neo::Rect&, neo::Color, float, float) override {}
+    void fillCircle(neo::Vec2, float, neo::Color) override {}
+    void polyline(const neo::Vec2*, int, neo::Color, float) override {}
+    void text(neo::Vec2, const char*, const char*, neo::Color, float, neo::FontRole) override {}
+    neo::Vec2 measureText(const char* s, const char* end, float size, neo::FontRole) override {
+        size_t n = end ? static_cast<size_t>(end - s) : std::char_traits<char>::length(s);
+        return {static_cast<float>(n) * size * 0.5f, size};
+    }
+};
+
+static bool hasRun(const neo::RichText& rt, const std::string& text, neo::FontRole role) {
+    for (const neo::TextRun& r : rt.runs)
+        if (r.text.find(text) != std::string::npos && r.role == role) return true;
+    return false;
+}
+
+static void testText() {
+    std::printf("text\n");
+    MonoPainter p;
+    neo::Theme t = neo::Theme::light();
+    t.fontSize = 20;  // characters are 10 px wide
+    {  // Inline styles and the copied text.
+        neo::RichText rt = neo::layoutMarkdown(p, t, "Hello **bold** *it* `code` ~~gone~~", 1000);
+        CHECK(rt.plain == "Hello bold it code gone");
+        CHECK(hasRun(rt, "bold", neo::FontRole::TextBold) && hasRun(rt, "it", neo::FontRole::TextItalic));
+        CHECK(hasRun(rt, "code", neo::FontRole::Mono) && hasRun(rt, "Hello", neo::FontRole::Text));
+        bool struck = false;
+        for (const neo::TextRun& r : rt.runs) struck = struck || (r.text == "gone" && r.strike);
+        CHECK(struck);
+        CHECK(!rt.boxes.empty());  // the inline code background
+    }
+    {  // snake_case and 2 * 3 are not markup.
+        neo::RichText rt = neo::layoutMarkdown(p, t, "my_var_name and 2 * 3 * 4", 1000);
+        CHECK(rt.plain == "my_var_name and 2 * 3 * 4");
+        CHECK(!hasRun(rt, "var", neo::FontRole::TextItalic));
+    }
+    {  // Wrapping at spaces: each line fits; the copy keeps spaces, not line breaks.
+        neo::RichText rt = neo::layoutMarkdown(p, t, "aaaa bbbb cccc dddd", 95);  // 9 characters per line
+        float maxRight = 0;
+        for (const neo::TextRun& r : rt.runs) maxRight = std::max(maxRight, r.box.right());
+        CHECK(maxRight <= 95.5f);
+        CHECK(rt.plain == "aaaa bbbb cccc dddd");
+        CHECK(rt.height > 20 * 1.4f * 1.5f);  // more than one line
+    }
+    {  // A word longer than the line is broken.
+        neo::RichText rt = neo::layoutMarkdown(p, t, "abcdefghijklmnopqrstuvwxyz", 100);
+        CHECK(rt.plain == "abcdefghijklmnopqrstuvwxyz" && rt.runs.size() >= 3);
+    }
+    {  // Blocks: heading, list, code with its own copy text, table, quote, rule, link.
+        std::string md = "# Title\n\n- one\n- two\n  - nested\n1. first\n\n```cpp\nint x = 1;\nreturn x;\n```\n\n"
+                         "| A | B |\n|---|---|\n| 1 | 2 |\n\n> quoted\n\n---\nSee [docs](https://example.com) or https://x.org.";
+        neo::RichText rt = neo::layoutMarkdown(p, t, md, 600);
+        CHECK(hasRun(rt, "Title", neo::FontRole::Heading));
+        CHECK(rt.code.size() == 1 && rt.code[0].lang == "cpp" && rt.code[0].code == "int x = 1;\nreturn x;");
+        CHECK(rt.plain.find("int x = 1;\nreturn x;") != std::string::npos);
+        CHECK(rt.plain.find("A\tB\n1\t2") != std::string::npos);
+        CHECK(hasRun(rt, "quoted", neo::FontRole::TextItalic));
+        CHECK(rt.links.size() == 2 && rt.links[0] == "https://example.com" && rt.links[1] == "https://x.org");
+        float nestedX = -1, oneX = -1;
+        for (const neo::TextRun& r : rt.runs) {
+            if (r.text == "nested") nestedX = r.box.x;
+            if (r.text == "one") oneX = r.box.x;
+        }
+        CHECK(nestedX > oneX && oneX > 0);  // list text indented, nested further
+        CHECK(rt.plain.find("1. first") != std::string::npos);  // copied lists keep their numbers
+    }
+    {  // Streaming: an unclosed code fence runs to the end and is still a code block.
+        neo::RichText rt = neo::layoutMarkdown(p, t, "Here:\n```python\nprint(1)", 600);
+        CHECK(rt.code.size() == 1 && rt.code[0].code == "print(1)");
+    }
+    {  // Plain mode: no markup, newlines kept.
+        neo::TextStyle st;
+        st.markdown = false;
+        neo::RichText rt = neo::layoutMarkdown(p, t, "**not bold**\nline 2", 600, st);
+        CHECK(rt.plain == "**not bold**\nline 2");
+    }
+    {  // Hit testing and words.
+        neo::RichText rt = neo::layoutMarkdown(p, t, "hello world", 1000);
+        CHECK(neo::richTextHit(p, rt, {0, 5}) == 0);
+        CHECK(neo::richTextHit(p, rt, {31, 5}) == 3);    // nearest boundary after "hel"
+        CHECK(neo::richTextHit(p, rt, {900, 5}) == 11);  // past the end of the line
+        int a = 0, b = 0;
+        neo::richTextWord(rt, 8, a, b);
+        CHECK(a == 6 && b == 11);
+        CHECK(neo::richTextRunAt(rt, {5, 5}) >= 0 && neo::richTextRunAt(rt, {5, 500}) < 0);
+    }
+}
+
 int main() {
     testCore();
+    testText();
     testImGui();
     std::printf("\n%d checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

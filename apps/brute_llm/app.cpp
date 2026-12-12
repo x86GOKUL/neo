@@ -78,6 +78,8 @@ struct AppState {
     char systemPrompt[4096] = "";  // sent first in every chat (empty = none)
     float temperature = 0.7f;
     bool openChatSettings = false;
+    int copiedMsg = -1;  // reply whose COPY was just pressed
+    double copiedTime = 0;
     char tokenInput[512] = "";  // typed by the user in the TOKEN dialog, cleared after saving
     bool openToken = false;
 
@@ -1060,6 +1062,12 @@ void historyColumn(float width, float height) {
     if (!toDelete.empty()) deleteChat(toDelete);
 }
 
+// Links in replies open in the browser (web addresses only).
+void openLink(const std::string& url) {
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) return;
+    ::ShellExecuteW(nullptr, L"open", widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 void chatSettings() {
     const neo::Theme& t = T();
     if (g->openChatSettings) {
@@ -1122,16 +1130,32 @@ void chatCard(float width, float height) {
         bool idle = !streaming && !g->engine.busy();
         bool lastUser = user && (i + 1 == g->chat.size() || (i + 2 == g->chat.size()));
         bool lastReply = !user && i + 1 == g->chat.size();
+        float bw = S(120), right = rw - S(30);
         if (idle && (lastUser || (lastReply && st == llm::State::Ready))) {
-            float bw = S(120);
-            ImGui::SameLine(rw - bw - S(30));
+            ImGui::SameLine(right - bw);
             if (lastUser && ui::Button("EDIT##msg", t.surface, ImVec2(bw, 0))) editLast();
             if (lastReply && ui::Button("REGENERATE##msg", t.surface, ImVec2(bw, 0))) regenerate();
+            right -= bw + t.spacing;
         }
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + rw - S(40));
-        if (c.msg.content.empty() && streaming && i + 1 == g->chat.size()) ImGui::TextDisabled("thinking...");
-        else ImGui::TextUnformatted(c.msg.content.c_str());
-        ImGui::PopTextWrapPos();
+        bool replyDone = !user && !c.msg.content.empty() && !(streaming && i + 1 == g->chat.size());
+        if (replyDone) {  // copies the reply as written (Markdown)
+            bool copied = g->copiedMsg == static_cast<int>(i) && ImGui::GetTime() - g->copiedTime < 1.5;
+            float cw2 = S(100);
+            ImGui::SameLine(right - cw2);
+            if (ui::Button(copied ? "COPIED##msg" : "COPY##msg", copied ? kGreen : t.surface, ImVec2(cw2, 0))) {
+                ImGui::SetClipboardText(c.msg.content.c_str());
+                g->copiedMsg = static_cast<int>(i);
+                g->copiedTime = ImGui::GetTime();
+            }
+        }
+        if (c.msg.content.empty() && streaming && i + 1 == g->chat.size()) {
+            ImGui::TextDisabled("thinking...");
+        } else {
+            neo::TextStyle ts;
+            ts.markdown = !user;  // your own messages are shown as typed
+            std::string link = ui::Markdown("##text", c.msg.content, rw - S(40), ts);
+            if (!link.empty()) openLink(link);
+        }
         ImGui::Dummy(ImVec2(0, S(8)));
         ImGui::PopID();
     }
@@ -1203,9 +1227,8 @@ void compareColumn(const char* id, const char* tag, Color color, const std::stri
     else ImGui::TextDisabled("%s", idleText);
     float boxH = top + h - ImGui::GetCursorScreenPos().y;
     ImGui::BeginChild(id, ImVec2(w, boxH), ImGuiChildFlags_Borders);
-    ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextUnformatted(s.text.c_str());
-    ImGui::PopTextWrapPos();
+    std::string link = ui::Markdown("##text", s.text, ImGui::GetContentRegionAvail().x);
+    if (!link.empty()) openLink(link);
     if (!gs.done && gs.tokens > 0 && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - S(40)) ImGui::SetScrollHereY(1.0f);
     ImGui::EndChild();
     ImGui::EndGroup();
@@ -1776,13 +1799,8 @@ void AppInit(float dpiScale, int argc, char** argv) {
         if (std::strcmp(argv[i], "--autoload") == 0) autoload = true;
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
-    auto load = [&](const char* path) -> ImFont* {
-        if (::GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return nullptr;
-        return io.Fonts->AddFontFromFileTTF(path);
-    };
-    ImFont* body = load("C:\\Windows\\Fonts\\segoeuib.ttf");
-    ImFont* heading = load("C:\\Windows\\Fonts\\seguibl.ttf");
-    ui::SetFonts(body, heading ? heading : body);
+    (void)io;
+    ui::LoadWindowsFonts();  // UI, reading and code fonts, with emoji and CJK fallbacks
     ImGuiStyle& style = ImGui::GetStyle();
     style.FontSizeBase = 16.0f;
     style.FontScaleDpi = dpiScale;

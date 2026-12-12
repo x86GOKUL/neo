@@ -53,8 +53,10 @@ struct Color {
     Color darken(float t) const { return mix(Color{0, 0, 0, a}, t); }
 };
 
-// Which font an adapter should use for a piece of text.
-enum class FontRole { Body, Heading };
+// Which font an adapter should use for a piece of text. Body and Heading are
+// the UI fonts (labels, titles); the Text* roles and Mono are for reading text
+// (see neo_text.h). Adapters fall back to Body for roles they have no font for.
+enum class FontRole { Body, Heading, Text, TextBold, TextItalic, TextBoldItalic, Mono };
 
 // ---------------------------------------------------------------------------
 // Theme: every color and size the look depends on

@@ -16,7 +16,7 @@ set(NEO_IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui" CACHE PATH
     "Dear ImGui source folder, used when no 'imgui' target exists yet")
 
 # --- Core: toolkit-independent, no dependencies ------------------------------
-add_library(neo_core src/neo_core.cpp)
+add_library(neo_core src/neo_core.cpp src/neo_text.cpp)
 add_library(neo::core ALIAS neo_core)
 target_include_directories(neo_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
@@ -38,6 +38,8 @@ if(NEO_BUILD_IMGUI)
             ${NEO_IMGUI_DIR}/imgui_widgets.cpp
             ${NEO_IMGUI_DIR}/imgui_demo.cpp)
         target_include_directories(imgui PUBLIC ${NEO_IMGUI_DIR})
+        # Characters above U+FFFF (most emoji) need 32-bit ImWchar.
+        target_compile_definitions(imgui PUBLIC IMGUI_USE_WCHAR32)
     endif()
 
     add_library(neo_imgui src/neo_imgui.cpp)

@@ -20,6 +20,7 @@
 
 #include "imgui.h"
 #include "neo/neo_core.h"
+#include "neo/neo_text.h"
 
 namespace neo::imgui {
 
@@ -61,6 +62,28 @@ const Theme& GetTheme();
 // Fonts for normal text and for headings/card titles. nullptr = current font.
 // Any size works: neo asks ImGui for the size it needs.
 void SetFonts(ImFont* body, ImFont* heading);
+
+// Every font role (see FontRole). nullptr entries fall back to body.
+struct FontSet {
+    ImFont* body = nullptr;            // UI labels
+    ImFont* heading = nullptr;         // card titles, big numbers
+    ImFont* text = nullptr;            // reading text (Markdown), regular weight
+    ImFont* textBold = nullptr;
+    ImFont* textItalic = nullptr;
+    ImFont* textBoldItalic = nullptr;
+    ImFont* mono = nullptr;            // code
+};
+void SetFonts(const FontSet& fonts);
+ImFont* GetFont(FontRole role);
+
+#ifdef _WIN32
+// Loads Windows' own fonts for every role: Segoe UI (bold for the UI, black
+// for headings, regular/bold/italic for reading) and Consolas for code, with
+// symbol, emoji and Chinese/Japanese fallbacks merged in (each file read once).
+// Call after ImGui::CreateContext and before the first frame. Returns the set
+// it also passed to SetFonts.
+FontSet LoadWindowsFonts();
+#endif
 
 // Like ImGui::BeginDisabled, but neo widgets also switch to their disabled look.
 void BeginDisabled(bool disabled = true);
@@ -110,6 +133,15 @@ bool InputText(const char* label, std::string* str, const char* hint = nullptr,
 void BeginCard(const char* title = nullptr, float width = 0.0f);
 void BeginCard(const char* title, float width, Color headerFill);
 void EndCard();
+
+// Markdown (or plain text with style.markdown = false), wrapped to `width`
+// (0 = available width). The text can be selected with the mouse (double-click
+// for a word) and copied with Ctrl+C or the right-click menu; fenced code
+// blocks get a COPY button. Returns the URL of a link the user clicked, or "".
+// Layout is cached per id, so it's cheap to call every frame, even while the
+// text grows (streaming).
+std::string Markdown(const char* id, const std::string& text, float width = 0.0f,
+                     const TextStyle& style = {});
 
 void Badge(const char* text, Color fill);
 void Heading(const char* text);

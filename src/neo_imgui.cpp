@@ -6,9 +6,12 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <unordered_map>
 #include <type_traits>
 #include <vector>
 
@@ -28,8 +31,24 @@ struct CardFrame {
 
 struct Context {
     Theme theme = Theme::light();
-    ImFont* bodyFont = nullptr;
-    ImFont* headingFont = nullptr;
+    FontSet fonts;
+    // Markdown widgets: cached layouts and the one active selection.
+    struct TextCache {
+        std::string text;
+        float width = 0, size = 0;
+        bool markdown = true;
+        std::uint32_t color = 0;
+        int lastFrame = 0;
+        RichText rt;
+    };
+    std::unordered_map<ImGuiID, TextCache> texts;
+    ImGuiID selId = 0;
+    int selAnchor = 0, selCaret = 0;
+    bool selWord = false;
+    int pressLink = -1;
+    ImVec2 pressPos;
+    std::string menuText;  // what the right-click menu's COPY copies
+    std::unordered_map<ImGuiID, double> copiedAt;
     std::vector<bool> disabledStack;
     // unique_ptr: ImDrawListSplitter must not be copied or moved.
     std::vector<std::unique_ptr<CardFrame>> cards;
@@ -270,10 +289,22 @@ void ImGuiPainter::polyline(const Vec2* points, int count, Color c, float thickn
 }
 
 static ImFont* fontFor(FontRole role) {
-    ImFont* f = role == FontRole::Heading ? ctx().headingFont : ctx().bodyFont;
-    if (!f) f = ctx().bodyFont;
+    const FontSet& s = ctx().fonts;
+    ImFont* f = nullptr;
+    switch (role) {
+    case FontRole::Body: f = s.body; break;
+    case FontRole::Heading: f = s.heading; break;
+    case FontRole::Text: f = s.text; break;
+    case FontRole::TextBold: f = s.textBold ? s.textBold : s.body; break;
+    case FontRole::TextItalic: f = s.textItalic ? s.textItalic : s.text; break;
+    case FontRole::TextBoldItalic: f = s.textBoldItalic ? s.textBoldItalic : (s.textBold ? s.textBold : s.body); break;
+    case FontRole::Mono: f = s.mono ? s.mono : s.text; break;
+    }
+    if (!f) f = s.body;
     return f ? f : ImGui::GetFont();
 }
+
+ImFont* GetFont(FontRole role) { return fontFor(role); }
 
 void ImGuiPainter::text(Vec2 pos, const char* s, const char* end, Color c, float size,
                         FontRole role) {
@@ -305,9 +336,68 @@ void SetTheme(const Theme& theme) {
 const Theme& GetTheme() { return ctx().theme; }
 
 void SetFonts(ImFont* body, ImFont* heading) {
-    ctx().bodyFont = body;
-    ctx().headingFont = heading;
+    ctx().fonts.body = body;
+    ctx().fonts.heading = heading;
 }
+
+void SetFonts(const FontSet& fonts) {
+    ctx().fonts = fonts;
+    ctx().texts.clear();  // layouts depend on the fonts
+}
+
+#ifdef _WIN32
+FontSet LoadWindowsFonts() {
+    ImGuiIO& io = ImGui::GetIO();
+    const char* windir = std::getenv("WINDIR");
+    std::string dir = std::string(windir ? windir : "C:\\Windows") + "\\Fonts\\";
+    // Fallback fonts are read once and shared by every font they're merged into.
+    struct Blob {
+        std::vector<char> data;
+    };
+    static std::vector<std::unique_ptr<Blob>> blobs;
+    auto read = [&](const char* name) -> Blob* {
+        FILE* f = std::fopen((dir + name).c_str(), "rb");
+        if (!f) return nullptr;
+        auto b = std::make_unique<Blob>();
+        std::fseek(f, 0, SEEK_END);
+        long n = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        b->data.resize(n > 0 ? static_cast<size_t>(n) : 0);
+        size_t got = b->data.empty() ? 0 : std::fread(b->data.data(), 1, b->data.size(), f);
+        std::fclose(f);
+        if (got != b->data.size() || got == 0) return nullptr;
+        blobs.push_back(std::move(b));
+        return blobs.back().get();
+    };
+    std::vector<Blob*> fallbacks;
+    for (const char* name : {"seguisym.ttf", "seguiemj.ttf", "msyh.ttc", "YuGothR.ttc", "malgun.ttf"})
+        if (Blob* b = read(name)) fallbacks.push_back(b);
+    auto load = [&](const char* name) -> ImFont* {
+        FILE* f = std::fopen((dir + name).c_str(), "rb");
+        if (!f) return nullptr;
+        std::fclose(f);
+        ImFont* font = io.Fonts->AddFontFromFileTTF((dir + name).c_str());
+        for (Blob* b : fallbacks) {
+            ImFontConfig cfg;
+            cfg.MergeMode = true;
+            cfg.FontDataOwnedByAtlas = false;
+            io.Fonts->AddFontFromMemoryTTF(b->data.data(), static_cast<int>(b->data.size()), 0.0f, &cfg);
+        }
+        return font;
+    };
+    FontSet s;
+    s.body = load("segoeuib.ttf");
+    s.heading = load("seguibl.ttf");
+    s.text = load("segoeui.ttf");
+    s.textBold = load("seguisb.ttf");  // semibold reads better than bold in running text
+    s.textItalic = load("segoeuii.ttf");
+    s.textBoldItalic = load("seguisbi.ttf");
+    s.mono = load("consola.ttf");
+    if (!s.heading) s.heading = s.body;
+    SetFonts(s);
+    return s;
+}
+#endif
 
 void BeginDisabled(bool disabled) {
     ctx().disabledStack.push_back(disabled);
@@ -643,6 +733,166 @@ void EndCard() {
 }
 
 // Small pieces ---------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Markdown
+// ---------------------------------------------------------------------------
+
+std::string Markdown(const char* id, const std::string& text, float width, const TextStyle& style) {
+    Context& c = ctx();
+    const Theme& t = c.theme;
+    if (width <= 0) width = ImGui::GetContentRegionAvail().x;
+    width = std::max(width, 40.0f);
+    ImGuiID wid = ImGui::GetID(id);
+    ImGuiPainter p;
+
+    // Layout, redone only when the text, width or style changed.
+    float size = style.size > 0 ? style.size : t.fontSize;
+    std::uint32_t colorKey = ToImU32(style.color.a ? style.color : t.text);
+    Context::TextCache& tc = c.texts[wid];
+    if (tc.lastFrame == 0 || tc.text != text || tc.width != width || tc.size != size || tc.markdown != style.markdown ||
+        tc.color != colorKey) {
+        tc.rt = layoutMarkdown(p, t, text, width, style);
+        tc.text = text;
+        tc.width = width;
+        tc.size = size;
+        tc.markdown = style.markdown;
+        tc.color = colorKey;
+    }
+    int frame = ImGui::GetFrameCount();
+    tc.lastFrame = frame;
+    if (frame % 600 == 0)  // forget layouts not drawn for a while
+        for (auto it = c.texts.begin(); it != c.texts.end();)
+            it = frame - it->second.lastFrame > 600 ? c.texts.erase(it) : std::next(it);
+    const RichText& rt = tc.rt;
+
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImVec2 box(width, std::max(1.0f, rt.height));
+    ImGui::SetNextItemAllowOverlap();  // COPY buttons on top take the mouse
+    ImGui::InvisibleButton(id, box);
+    bool hovered = ImGui::IsItemHovered();
+    bool active = ImGui::IsItemActive();
+    ImVec2 mouse = ImGui::GetIO().MousePos;
+    Vec2 local{mouse.x - pos.x, mouse.y - pos.y};
+    std::string clicked;
+    int n = static_cast<int>(rt.plain.size());
+    if (c.selId == wid) {
+        c.selAnchor = std::clamp(c.selAnchor, 0, n);
+        c.selCaret = std::clamp(c.selCaret, 0, n);
+    }
+
+    // Mouse: press to place, drag to select, double-click for a word, click a link.
+    if (ImGui::IsItemActivated()) {
+        int hit = richTextHit(p, rt, local);
+        if (ImGui::GetIO().KeyShift && c.selId == wid) {
+            c.selCaret = hit;
+        } else {
+            c.selId = wid;
+            c.selAnchor = c.selCaret = hit;
+        }
+        c.selWord = false;
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            int a = 0, b = 0;
+            richTextWord(rt, hit, a, b);
+            c.selAnchor = a;
+            c.selCaret = b;
+            c.selWord = true;
+        }
+        int run = richTextRunAt(rt, local);
+        c.pressLink = run >= 0 ? rt.runs[run].link : -1;
+        c.pressPos = mouse;
+    }
+    if (active && c.selId == wid && !c.selWord && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f))
+        c.selCaret = richTextHit(p, rt, local);
+    if (ImGui::IsItemDeactivated() && c.pressLink >= 0 && c.pressLink < static_cast<int>(rt.links.size())) {
+        float dx = mouse.x - c.pressPos.x, dy = mouse.y - c.pressPos.y;
+        if (dx * dx + dy * dy < 16 && c.selAnchor == c.selCaret) clicked = rt.links[c.pressLink];
+        c.pressLink = -1;
+    }
+    if (c.selId == wid && !hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsPopupOpen(id))
+        c.selId = 0;  // a click anywhere else ends the selection
+    int selA = 0, selB = 0;
+    if (c.selId == wid) {
+        selA = std::min(c.selAnchor, c.selCaret);
+        selB = std::max(c.selAnchor, c.selCaret);
+    }
+
+    // Keyboard: Ctrl+C copies, Ctrl+A selects everything (while not typing elsewhere).
+    if (c.selId == wid && !ImGui::GetIO().WantTextInput) {
+        if (selB > selA && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_C))
+            ImGui::SetClipboardText(rt.plain.substr(static_cast<size_t>(selA), static_cast<size_t>(selB - selA)).c_str());
+    }
+    if (hovered && !ImGui::GetIO().WantTextInput && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_A)) {
+        c.selId = wid;
+        c.selAnchor = 0;
+        c.selCaret = n;
+        selA = 0;
+        selB = n;
+    }
+    if (hovered) {
+        int run = richTextRunAt(rt, local);
+        ImGui::SetMouseCursor(run >= 0 && rt.runs[run].link >= 0 ? ImGuiMouseCursor_Hand : ImGuiMouseCursor_TextInput);
+        if (run >= 0 && rt.runs[run].link >= 0 && !active) ImGui::SetTooltip("%s", rt.links[rt.runs[run].link].c_str());
+    }
+
+    // Right-click menu.
+    ImGui::PushID(id);
+    if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
+        c.menuText = selB > selA ? rt.plain.substr(static_cast<size_t>(selA), static_cast<size_t>(selB - selA)) : rt.plain;
+        ImGui::OpenPopup("##textmenu");
+    }
+    if (ImGui::BeginPopup("##textmenu")) {
+        if (ImGui::Selectable(selB > selA ? "COPY SELECTION" : "COPY ALL")) ImGui::SetClipboardText(c.menuText.c_str());
+        if (ImGui::Selectable("SELECT ALL")) {
+            c.selId = wid;
+            c.selAnchor = 0;
+            c.selCaret = n;
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+
+    if (ImGui::IsRectVisible(pos, ImVec2(pos.x + box.x, pos.y + box.y)))
+        drawRichText(p, t, rt, {pos.x, pos.y}, selA, selB);
+
+    // COPY buttons on code blocks.
+    float fs = std::round(size * 0.78f);
+    for (size_t i = 0; i < rt.code.size(); ++i) {
+        const RichCode& code = rt.code[i];
+        ImGui::PushID(id);
+        ImGui::PushID(static_cast<int>(i));
+        ImGuiID bid = ImGui::GetID("copy");
+        auto it = c.copiedAt.find(bid);
+        bool copied = it != c.copiedAt.end() && ImGui::GetTime() - it->second < 1.5;
+        const char* label = copied ? "COPIED" : "COPY";
+        Vec2 ls = p.measureText(label, nullptr, fs, FontRole::Body);
+        float bh = std::round(size * 1.7f) - 2 * std::max(1.0f, std::round(t.borderWidth * 0.67f));
+        float bw = std::round(p.measureText("COPIED", nullptr, fs, FontRole::Body).x + size);
+        ImVec2 bp(pos.x + code.box.right() - bw - std::round(size * 0.35f), pos.y + code.box.y + std::round(t.borderWidth * 0.67f));
+        if (ImGui::IsRectVisible(bp, ImVec2(bp.x + bw, bp.y + bh))) {
+            ImGui::SetCursorScreenPos(bp);
+            if (ImGui::InvisibleButton("copy", ImVec2(bw, bh))) {
+                ImGui::SetClipboardText(code.code.c_str());
+                c.copiedAt[bid] = ImGui::GetTime();
+            }
+            bool h = ImGui::IsItemHovered();
+            if (h) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            Rect r{bp.x, bp.y + std::round(bh * 0.15f), bw, std::round(bh * 0.7f)};
+            p.fillRect(r, copied ? t.success : (h ? t.primary : t.surface), 0);
+            p.strokeRect(r, t.border, std::max(1.0f, std::round(t.borderWidth * 0.67f)), 0);
+            Color ink = readableText(t, copied ? t.success : (h ? t.primary : t.surface));
+            p.text({std::round(r.x + (r.w - ls.x) * 0.5f), std::round(r.y + (r.h - ls.y) * 0.5f)}, label, nullptr, ink, fs,
+                   FontRole::Body);
+        }
+        ImGui::PopID();
+        ImGui::PopID();
+    }
+    if (!rt.code.empty()) {  // back below the text, as if it were one item
+        ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + box.y));
+        ImGui::Dummy(ImVec2(1, 0));
+    }
+    return clicked;
+}
 
 void Badge(const char* text, Color fill) {
     const Theme& t = ctx().theme;
