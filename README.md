@@ -131,6 +131,37 @@ the .exe or its parent folder. Neither folder is part of the source.
 build\brute_llm.exe              # --dark, --autoload (load the first model at start)
 ```
 
+**Installing (once released):**
+
+```powershell
+scoop bucket add brute https://github.com/<you>/scoop-bucket
+scoop install brute-llm
+```
+
+```powershell
+winget install Gokulkumar.BRUTE-LLM
+```
+
+Or download the zip from the releases page and unpack it anywhere. The .exe isn't code-signed
+yet, so Windows may show "Windows protected your PC": click **More info**, then **Run anyway**.
+Scoop and winget installs don't show that warning. With Scoop, `models\`, `runtime\`, chats and
+settings live in Scoop's persist folder, so updates keep them.
+
+**Releasing a version:**
+
+1. Set the version in `apps/brute_llm/VERSION`, then run
+   `tools\package_llm.ps1`. It writes `dist\BRUTE-LLM-<version>-win-x64.zip`.
+2. Create a GitHub release tagged `v<version>` and upload that zip.
+3. Run `tools\make_manifests.ps1 -GitHub <you>/<repo> -License <license> -Publisher "<name>"`.
+   It writes manifests pinned to the zip's SHA-256 into `dist\manifests\`.
+4. **Scoop:** commit `scoop\brute-llm.json` to your bucket repo (a GitHub repo named, say,
+   `scoop-bucket`, with the file in a `bucket\` folder). After that, its `checkver` and
+   `autoupdate` let Scoop's tools pick up new releases.
+5. **winget:** open a pull request to
+   [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) with the `winget\manifests\...`
+   folder (`wingetcreate submit` can do it for you). Microsoft's bots validate and scan it; a
+   human reviewer usually merges within a few days. Later versions go the same way.
+
 ## Showcase: BRUTE//SYS
 
 <img src="docs/logo-brute-sys.png" width="96" alt="BRUTE//SYS logo">

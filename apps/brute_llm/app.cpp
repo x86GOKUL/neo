@@ -748,6 +748,22 @@ bool deleteTree(const std::wstring& dir) {
     return ::SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
 }
 
+// The folder a path really is: Scoop links runtime\ to its "persist" folder,
+// and the update swap must rename that one, not the link.
+std::wstring realPath(const std::wstring& dir) {
+    HANDLE h = ::CreateFileW(dir.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return dir;
+    wchar_t buf[1024];
+    DWORD n = ::GetFinalPathNameByHandleW(h, buf, 1024, FILE_NAME_NORMALIZED);
+    ::CloseHandle(h);
+    if (n == 0 || n >= 1024) return dir;
+    std::wstring p(buf, n);
+    if (p.rfind(L"\\\\?\\UNC\\", 0) == 0) return L"\\\\" + p.substr(8);
+    if (p.rfind(L"\\\\?\\", 0) == 0) return p.substr(4);
+    return p;
+}
+
 // llama.cpp updates: looked up once per start. The new build unpacks into
 // runtime_new\ next to the working one, and swaps in once no model is loaded.
 void runtimeUpdate(float cw) {
@@ -764,7 +780,8 @@ void runtimeUpdate(float cw) {
     if (s.stage == St::Checking || s.stage == St::Idle) return;
     if (!g->updating && (s.stage != St::Found || s.tag == g->runtimeTag)) return;  // up to date, or offline
     float bw = cw - T().hoverLift - shadow();
-    std::wstring live = g->root + L"\\runtime", fresh = g->root + L"\\runtime_new";
+    std::wstring live = realPath(g->root + L"\\runtime");  // the swap happens next to the real folder
+    std::wstring fresh = live + L"_new";
     auto off = [](llm::State x) { return x == llm::State::Stopped || x == llm::State::Failed; };
     bool engineOff = off(g->engine.state()) && off(g->engineB.state());
     ImGui::PushTextWrapPos(ImGui::GetCursorScreenPos().x + cw);
@@ -801,7 +818,7 @@ void runtimeUpdate(float cw) {
             ImGui::TextUnformatted("Ready: unload the model to switch to the new llama.cpp.");
         } else {
             // Swap: runtime -> runtime_old, runtime_new -> runtime, then delete the old one.
-            std::wstring old = g->root + L"\\runtime_old";
+            std::wstring old = live + L"_old";
             deleteTree(old);
             bool ok = ::MoveFileExW(live.c_str(), old.c_str(), 0) != 0;
             if (ok && !::MoveFileExW(fresh.c_str(), live.c_str(), 0)) {

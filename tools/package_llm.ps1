@@ -5,16 +5,19 @@
 # The zip holds brute_llm.exe (statically linked: no DLLs needed), an empty
 # models\ folder and a short README. llama.cpp is not included: on first run
 # the app downloads the right build for the PC's GPU into runtime\.
-# Output: dist\BRUTE-LLM-<yyyy-MM-dd>-win-x64.zip
+# Output: dist\BRUTE-LLM-<version>-win-x64.zip, version from apps\brute_llm\VERSION.
+# Then tools\make_manifests.ps1 writes the Scoop and winget manifests for it.
 
-param([string]$Root = (Split-Path -Parent $PSScriptRoot))
+param([string]$Root = (Split-Path -Parent $PSScriptRoot),
+      [string]$Version = '')
 
 $ErrorActionPreference = 'Stop'
 $build = Join-Path $Root 'build'
 cmake --build $build -j 8 --target brute_llm
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 
-$name = 'BRUTE-LLM-' + (Get-Date -Format 'yyyy-MM-dd') + '-win-x64'
+if (-not $Version) { $Version = (Get-Content (Join-Path $Root 'apps\brute_llm\VERSION') -Raw).Trim() }
+$name = "BRUTE-LLM-$Version-win-x64"
 $dist = Join-Path $Root 'dist'
 $stage = Join-Path $dist $name
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
