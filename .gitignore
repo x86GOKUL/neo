@@ -1,0 +1,10 @@
+build/
+imgui.ini
+brute_beat_export.wav
+dist/
+runtime/
+models/
+chats/
+settings.json
+*.old.exe
+brute_sys_*.csv

@@ -1,0 +1,48 @@
+// GGUF header reading and the "will it fit?" estimate. Only the metadata at
+// the start of a model file is needed, so a remote file's first few MB (one
+// HTTP range request) is enough to judge it before downloading.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace gguf {
+
+struct Info {
+    std::string arch, name;
+    int layers = 0;
+    int trainedContext = 0;
+    int embd = 0, heads = 0;
+    double kvHeadsTotal = 0;  // KV heads summed over all layers (per-layer arrays allowed)
+    int headDimK = 0, headDimV = 0;
+    int experts = 0;
+    std::uint64_t vocab = 0;
+    bool ok = false;
+};
+
+enum class Parse { Ok, NeedMore, Invalid };
+// Parses as much of the header as `size` bytes allow. NeedMore: give it more bytes.
+Parse parse(const std::uint8_t* data, std::size_t size, Info& out);
+bool readFile(const std::wstring& path, Info& out);  // reads only the header part
+
+// KV cache bytes per token of context (f16 cache).
+double kvBytesPerToken(const Info& m);
+
+struct Fit {
+    enum Verdict { Fits, Tight, Partial, CpuOnly, TooBig } verdict = TooBig;
+    double gpuBytes = 0;     // VRAM needed at the chosen settings
+    double kvBytes = 0;      // of which KV cache (on the GPU)
+    double overheadBytes = 0; // of which working buffers and runtime
+    int gpuLayers = 0;       // layers that fit on the GPU at this context (== layers when it all fits)
+    int maxContext = 0;      // longest context that fits fully on the GPU (0 = none)
+};
+// weightBytes: total model file size; freeVram/freeRam: what's available now.
+Fit estimate(const Info& m, double weightBytes, int context, double freeVram, double freeRam);
+const char* verdictText(Fit::Verdict v);
+
+// "Q4_K_M", "IQ3_XS", "BF16"... from a file name, or "" if none recognised.
+std::string quantOf(const std::string& fileName);
+
+}  // namespace gguf

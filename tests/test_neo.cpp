@@ -1,0 +1,368 @@
+// Neo tests. No window or GPU needed.
+//
+// Part 1 checks the toolkit-independent core through a recording Painter:
+// this is also a tiny example of an adapter.
+// Part 2 runs real Dear ImGui frames headlessly and feeds simulated mouse and
+// keyboard input to the neo::imgui widgets.
+
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "imgui.h"
+#include "neo/neo_core.h"
+#include "neo/neo_imgui.h"
+
+static int g_failures = 0;
+static int g_checks = 0;
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        ++g_checks;                                                          \
+        if (!(cond)) {                                                       \
+            ++g_failures;                                                    \
+            std::printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+        }                                                                    \
+    } while (0)
+
+static bool near(float a, float b, float eps = 0.5f) { return std::fabs(a - b) <= eps; }
+static bool same(neo::Color a, neo::Color b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+}
+
+// ---------------------------------------------------------------------------
+// Part 1: core
+// ---------------------------------------------------------------------------
+
+struct RecordingPainter : neo::Painter {
+    struct Fill { neo::Rect r; neo::Color c; };
+    std::vector<Fill> fills;
+    std::vector<std::string> texts;
+
+    void fillRect(const neo::Rect& r, neo::Color c, float) override { fills.push_back({r, c}); }
+    void strokeRect(const neo::Rect&, neo::Color, float, float) override {}
+    void fillCircle(neo::Vec2, float, neo::Color) override {}
+    void polyline(const neo::Vec2*, int, neo::Color, float) override {}
+    void text(neo::Vec2, const char* s, const char*, neo::Color, float, neo::FontRole) override {
+        texts.emplace_back(s);
+    }
+    neo::Vec2 measureText(const char* s, const char*, float size, neo::FontRole) override {
+        return {static_cast<float>(std::char_traits<char>::length(s)) * size * 0.5f, size};
+    }
+};
+
+static void testCore() {
+    std::printf("core\n");
+    neo::Theme t = neo::Theme::light();
+    neo::Rect r{100, 100, 120, 44};
+    const float S = t.shadowOffset, L = t.hoverLift;
+
+    {  // Resting button: shadow at +S, then border, then fill inset by borderWidth.
+        RecordingPainter p;
+        neo::drawButton(p, t, r, "OK", t.primary, neo::WidgetState{});
+        CHECK(p.fills.size() == 3);
+        CHECK(near(p.fills[0].r.x, r.x + S) && near(p.fills[0].r.y, r.y + S));
+        CHECK(same(p.fills[0].c, t.shadow));
+        CHECK(near(p.fills[1].r.x, r.x) && near(p.fills[1].r.w, r.w));
+        CHECK(same(p.fills[1].c, t.border));
+        CHECK(near(p.fills[2].r.x, r.x + t.borderWidth));
+        CHECK(same(p.fills[2].c, t.primary));
+        CHECK(p.texts.size() == 1 && p.texts[0] == "OK");
+    }
+    {  // Fully pressed: face slides exactly onto the shadow.
+        RecordingPainter p;
+        neo::WidgetState s;
+        s.press = 1.0f;
+        s.hover = 1.0f;
+        neo::drawButton(p, t, r, "OK", t.primary, s);
+        CHECK(near(p.fills[1].r.x, p.fills[0].r.x) && near(p.fills[1].r.y, p.fills[0].r.y));
+    }
+    {  // Hovered: face lifts up-left.
+        RecordingPainter p;
+        neo::WidgetState s;
+        s.hover = 1.0f;
+        neo::drawButton(p, t, r, "OK", t.primary, s);
+        CHECK(near(p.fills[1].r.x, r.x - L) && near(p.fills[1].r.y, r.y - L));
+    }
+    {  // Disabled: gray fill, no movement.
+        RecordingPainter p;
+        neo::WidgetState s;
+        s.disabled = true;
+        s.hover = 1.0f;
+        s.press = 1.0f;
+        neo::drawButton(p, t, r, "OK", t.primary, s);
+        CHECK(same(p.fills[2].c, t.disabled));
+        CHECK(near(p.fills[1].r.x, r.x));
+    }
+    {  // Text color follows the fill: black on yellow, white on dark gray.
+        neo::Theme d = neo::Theme::dark();
+        CHECK(same(neo::readableText(t, t.primary), t.textOnFill));
+        CHECK(same(neo::readableText(d, d.primary), d.textOnFill));
+        CHECK(same(neo::readableText(d, d.track), d.text));
+        // Light theme on a black fill: both theme inks are black, so white is used.
+        CHECK(same(neo::readableText(t, t.border), neo::Color::hex(0xFFFFFF)));
+        CHECK(same(neo::readableText(d, d.border), d.textOnFill));
+    }
+    {  // Helpers.
+        float v = 0.0f;
+        for (int i = 0; i < 120; ++i) v = neo::approach(v, 1.0f, 1.0f / 60.0f, t.animSpeed);
+        CHECK(v == 1.0f);
+        CHECK(near(t.scaled(2.0f).borderWidth, t.borderWidth * 2.0f));
+        neo::Rect s = neo::snap({0.4f, 0.6f, 10.2f, 10.2f});
+        CHECK(s.x == 0.0f && s.y == 1.0f && s.w == 11.0f && s.h == 10.0f);
+        CHECK(same(neo::Color::hex(0xFFD23F), neo::Color{0xFF, 0xD2, 0x3F, 0xFF}));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Part 2: Dear ImGui adapter, headless
+// ---------------------------------------------------------------------------
+
+namespace ui = neo::imgui;
+
+static void runFrame(const std::function<void()>& body) {
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ImVec2(900, 700));
+    ImGui::Begin("test", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings);
+    body();
+    ImGui::End();
+    ImGui::Render();
+}
+
+struct ItemRect {
+    ImVec2 min, max;
+    ImVec2 center() const { return ImVec2((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f); }
+};
+
+// Moves the mouse to `at`, presses and releases, one event per frame (the
+// way real input arrives). Returns how many frames `body` reported true.
+static int clickAt(ImVec2 at, const std::function<bool()>& body) {
+    ImGuiIO& io = ImGui::GetIO();
+    int hits = 0;
+    io.AddMousePosEvent(at.x, at.y);
+    runFrame([&] { hits += body() ? 1 : 0; });
+    io.AddMouseButtonEvent(0, true);
+    runFrame([&] { hits += body() ? 1 : 0; });
+    io.AddMouseButtonEvent(0, false);
+    runFrame([&] { hits += body() ? 1 : 0; });
+    io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+    runFrame([&] { hits += body() ? 1 : 0; });
+    return hits;
+}
+
+// Runs one frame to find where a widget is laid out.
+static ItemRect locate(const std::function<void()>& body) {
+    ItemRect r;
+    runFrame([&] {
+        body();
+        r.min = ImGui::GetItemRectMin();
+        r.max = ImGui::GetItemRectMax();
+    });
+    return r;
+}
+
+static void testImGui() {
+    std::printf("imgui adapter\n");
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(900, 700);
+    io.DeltaTime = 1.0f / 60.0f;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    unsigned char* pixels = nullptr;
+    int tw = 0, th = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &tw, &th);
+    ui::SetTheme(neo::Theme::light());
+
+    {  // Button fires exactly once per click.
+        auto body = [] { return ui::Button("Click me"); };
+        ItemRect r = locate([&] { body(); });
+        CHECK(r.max.x > r.min.x && r.max.y > r.min.y);
+        CHECK(clickAt(r.center(), body) == 1);
+    }
+    {  // Clicking elsewhere does nothing.
+        auto body = [] { return ui::Button("Click me"); };
+        CHECK(clickAt(ImVec2(850, 650), body) == 0);
+    }
+    {  // Disabled button never fires.
+        auto body = [] {
+            ui::BeginDisabled();
+            bool b = ui::Button("Nope");
+            ui::EndDisabled();
+            return b;
+        };
+        ItemRect r = locate([&] { body(); });
+        CHECK(clickAt(r.center(), body) == 0);
+    }
+    {  // Checkbox toggles on, then off.
+        bool v = false;
+        auto body = [&] { return ui::Checkbox("Check", &v); };
+        ItemRect r = locate([&] { body(); });
+        CHECK(clickAt(r.center(), body) == 1);
+        CHECK(v == true);
+        clickAt(r.center(), body);
+        CHECK(v == false);
+    }
+    {  // Toggle.
+        bool v = false;
+        auto body = [&] { return ui::Toggle("Toggle", &v); };
+        ItemRect r = locate([&] { body(); });
+        clickAt(r.center(), body);
+        CHECK(v == true);
+    }
+    {  // Radio group: clicking the second option selects it.
+        int choice = 0;
+        ItemRect second;
+        auto body = [&] {
+            bool c = ui::RadioButton("A", &choice, 0);
+            c |= ui::RadioButton("B", &choice, 1);
+            return c;
+        };
+        runFrame([&] {
+            ui::RadioButton("A", &choice, 0);
+            ui::RadioButton("B", &choice, 1);
+            second = {ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
+        });
+        CHECK(clickAt(second.center(), body) == 1);
+        CHECK(choice == 1);
+    }
+    {  // Slider: press at the far left = min, drag to the far right = max.
+        float v = 50.0f;
+        auto body = [&] { return ui::SliderFloat("##s", &v, 0.0f, 100.0f, "%.0f", 400.0f); };
+        ItemRect r = locate([&] { body(); });
+        float midY = r.center().y;
+        io.AddMousePosEvent(r.min.x + 1, midY);
+        runFrame([&] { body(); });
+        io.AddMouseButtonEvent(0, true);
+        runFrame([&] { body(); });
+        CHECK(near(v, 0.0f, 0.01f));
+        io.AddMousePosEvent(r.max.x + 50, midY);
+        runFrame([&] { body(); });
+        CHECK(near(v, 100.0f, 0.01f));
+        io.AddMousePosEvent(r.min.x + 2.0f + 200.0f, midY);  // about half way
+        runFrame([&] { body(); });
+        CHECK(v > 40.0f && v < 60.0f);
+        io.AddMouseButtonEvent(0, false);
+        runFrame([&] { body(); });
+    }
+    {  // Integer slider snaps to whole values in range.
+        int q = 3;
+        auto body = [&] { return ui::SliderInt("##q", &q, 1, 5, "%d", 300.0f); };
+        ItemRect r = locate([&] { body(); });
+        io.AddMousePosEvent(r.max.x - 2, r.center().y);  // inside, past the last step
+        runFrame([&] { body(); });
+        io.AddMouseButtonEvent(0, true);
+        runFrame([&] { body(); });
+        CHECK(q == 5);
+        io.AddMouseButtonEvent(0, false);
+        runFrame([&] { body(); });
+    }
+    {  // Knob: drag up raises the value, clamps at max; double-click resets.
+        float k = 0.5f;
+        auto body = [&] { return ui::Knob("##k", &k, 0.0f, 1.0f, "%.2f", 50.0f, neo::Color{}, 0.25f); };
+        ItemRect r = locate([&] { body(); });
+        io.AddMousePosEvent(r.center().x, r.center().y);
+        runFrame([&] { body(); });
+        io.AddMouseButtonEvent(0, true);
+        runFrame([&] { body(); });
+        io.AddMousePosEvent(r.center().x, r.center().y - 40.0f);  // 40 px up = +0.2
+        runFrame([&] { body(); });
+        CHECK(near(k, 0.7f, 0.02f));
+        io.AddMousePosEvent(r.center().x, r.center().y - 400.0f);
+        runFrame([&] { body(); });
+        CHECK(k == 1.0f);
+        io.AddMouseButtonEvent(0, false);
+        runFrame([&] { body(); });
+        io.AddMousePosEvent(r.center().x, r.center().y);
+        runFrame([&] { body(); });
+        for (int i = 0; i < 2; ++i) {
+            io.AddMouseButtonEvent(0, true);
+            runFrame([&] { body(); });
+            io.AddMouseButtonEvent(0, false);
+            runFrame([&] { body(); });
+        }
+        CHECK(near(k, 0.25f, 0.001f));
+        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        runFrame([&] { body(); });
+    }
+    {  // Core knob draws its caption.
+        RecordingPainter p;
+        neo::drawKnob(p, neo::Theme::light(), {0, 0, 50, 50}, 0.5f, neo::Theme::light().primary,
+                      "VOL", neo::WidgetState{});
+        CHECK(p.texts.size() == 1 && p.texts[0] == "VOL");
+    }
+    {  // InputText with std::string: click, type, and grow past the initial capacity.
+        std::string s;
+        auto body = [&] { return ui::InputText("##name", &s, "hint", 400.0f); };
+        ItemRect r = locate([&] { body(); });
+        clickAt(r.center(), [&] { return body(); });
+        // Clicking again keeps focus (clickAt moved the mouse away after release).
+        io.AddMousePosEvent(r.center().x, r.center().y);
+        io.AddMouseButtonEvent(0, true);
+        runFrame([&] { body(); });
+        io.AddMouseButtonEvent(0, false);
+        runFrame([&] { body(); });
+        io.AddInputCharactersUTF8("hi");
+        runFrame([&] { body(); });
+        CHECK(s == "hi");
+        std::string longText(200, 'x');
+        io.AddInputCharactersUTF8(longText.c_str());
+        runFrame([&] { body(); });
+        CHECK(s.size() == 202);
+    }
+    {  // Keyboard: Tab to the button, then Space and Enter each activate it once.
+        int hits = 0;
+        auto body = [&] {
+            if (ui::Button("Keyboard")) ++hits;
+        };
+        auto tap = [&](ImGuiKey key) {
+            io.AddKeyEvent(key, true);
+            runFrame(body);
+            io.AddKeyEvent(key, false);
+            runFrame(body);
+            runFrame(body);
+        };
+        runFrame(body);
+        tap(ImGuiKey_Tab);
+        CHECK(hits == 0);
+        tap(ImGuiKey_Space);
+        CHECK(hits == 1);
+        tap(ImGuiKey_Enter);
+        CHECK(hits == 2);
+    }
+    {  // Cards: nested, widgets stay inside the card width, size is reported.
+        ItemRect outer, button;
+        runFrame([&] {
+            ui::BeginCard("Outer", 500.0f);
+            ui::BeginCard(nullptr, 0.0f);
+            ui::Button("Wide", ImVec2(-1, 0));
+            button = {ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
+            ui::EndCard();
+            ui::EndCard();
+            outer = {ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
+        });
+        float shadow = std::round(ui::GetTheme().shadowOffset * 1.6f);
+        CHECK(near(outer.max.x - outer.min.x, 500.0f + shadow));
+        CHECK(button.max.x <= outer.min.x + 500.0f);
+        CHECK(button.min.x > outer.min.x);
+    }
+    {  // Switching themes at runtime restyles native ImGui too.
+        ui::SetTheme(neo::Theme::dark());
+        ImVec4 bg = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
+        neo::Color want = neo::Theme::dark().background;
+        CHECK(near(bg.x * 255.0f, want.r) && near(bg.y * 255.0f, want.g));
+        ui::SetTheme(neo::Theme::light());
+    }
+
+    ImGui::DestroyContext();
+}
+
+int main() {
+    testCore();
+    testImGui();
+    std::printf("\n%d checks, %d failed\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
