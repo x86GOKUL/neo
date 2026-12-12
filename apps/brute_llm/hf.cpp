@@ -4,6 +4,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dpapi.h>
 #include <winhttp.h>
 
 #include <algorithm>
@@ -76,6 +77,53 @@ bool splitPart(const std::string& name, int& part, int& count, std::string& base
 }
 
 namespace {
+std::mutex g_tokenMutex;
+std::string g_token;
+std::string token() {
+    std::lock_guard<std::mutex> lock(g_tokenMutex);
+    return g_token;
+}
+}  // namespace
+
+void setToken(const std::string& t) {
+    std::lock_guard<std::mutex> lock(g_tokenMutex);
+    g_token = t;
+}
+bool hasToken() { return !token().empty(); }
+
+// The token on disk is encrypted for this Windows user (DPAPI): other users and
+// other PCs can't read the file.
+bool saveToken(const std::wstring& file, const std::string& t) {
+    if (t.empty()) return ::DeleteFileW(file.c_str()) || ::GetLastError() == ERROR_FILE_NOT_FOUND;
+    DATA_BLOB in{static_cast<DWORD>(t.size()), reinterpret_cast<BYTE*>(const_cast<char*>(t.data()))}, out{};
+    if (!::CryptProtectData(&in, L"BRUTE-LLM Hugging Face token", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+        return false;
+    bool ok = false;
+    if (FILE* f = _wfopen(file.c_str(), L"wb")) {
+        ok = std::fwrite(out.pbData, 1, out.cbData, f) == out.cbData;
+        ok = std::fclose(f) == 0 && ok;
+    }
+    ::LocalFree(out.pbData);
+    return ok;
+}
+
+std::string loadToken(const std::wstring& file) {
+    std::string blob;
+    if (FILE* f = _wfopen(file.c_str(), L"rb")) {
+        char buf[4096];
+        blob.assign(buf, std::fread(buf, 1, sizeof buf, f));
+        std::fclose(f);
+    }
+    if (blob.empty()) return {};
+    DATA_BLOB in{static_cast<DWORD>(blob.size()), reinterpret_cast<BYTE*>(blob.data())}, out{};
+    if (!::CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return {};
+    std::string t(reinterpret_cast<char*>(out.pbData), out.cbData);
+    ::SecureZeroMemory(out.pbData, out.cbData);
+    ::LocalFree(out.pbData);
+    return t;
+}
+
+namespace {
 
 std::wstring widen(const std::string& s) {
     int n = ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
@@ -84,7 +132,8 @@ std::wstring widen(const std::string& s) {
     return w;
 }
 
-// One HTTPS GET to huggingface.co (redirects to its CDN are followed).
+// One HTTPS GET to huggingface.co. Redirects (to its file CDN) are followed by
+// hand, so the token goes to huggingface.co only, never to another host.
 // `sink` receives the body in chunks and returns false to stop.
 struct Get {
     HINTERNET session = nullptr, conn = nullptr, req = nullptr;
@@ -100,33 +149,65 @@ struct Get {
     bool open(const std::string& path, const std::string& range, std::string& error) {
         session = ::WinHttpOpen(L"BRUTE-LLM/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
         if (!session) session = ::WinHttpOpen(L"BRUTE-LLM/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
-        if (session) ::WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000);
-        conn = session ? ::WinHttpConnect(session, L"huggingface.co", INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr;
-        req = conn ? ::WinHttpOpenRequest(conn, L"GET", widen(path).c_str(), nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE)
-                   : nullptr;
-        if (!req) {
+        if (!session) {
             error = "Could not open a connection";
             return false;
         }
-        std::wstring headers = range.empty() ? L"" : L"Range: bytes=" + widen(range) + L"\r\n";
-        if (!::WinHttpSendRequest(req, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
-                                  headers.empty() ? 0 : static_cast<DWORD>(-1L), nullptr, 0, 0, 0) ||
-            !::WinHttpReceiveResponse(req, nullptr)) {
-            error = "No connection to huggingface.co (error " + std::to_string(::GetLastError()) + ")";
-            return false;
+        ::WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000);
+        std::wstring host = L"huggingface.co", target = widen(path);
+        const std::string tok = token();
+        for (int hop = 0;; ++hop) {
+            if (req) ::WinHttpCloseHandle(req);
+            if (conn) ::WinHttpCloseHandle(conn);
+            req = nullptr;
+            conn = ::WinHttpConnect(session, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+            req = conn ? ::WinHttpOpenRequest(conn, L"GET", target.c_str(), nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE) : nullptr;
+            if (!req || hop > 6) {
+                error = req ? "Too many redirects" : "Could not open a connection";
+                return false;
+            }
+            DWORD never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            ::WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &never, sizeof never);
+            std::wstring headers = range.empty() ? L"" : L"Range: bytes=" + widen(range) + L"\r\n";
+            if (!tok.empty() && host == L"huggingface.co") headers += L"Authorization: Bearer " + widen(tok) + L"\r\n";
+            if (!::WinHttpSendRequest(req, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
+                                      headers.empty() ? 0 : static_cast<DWORD>(-1L), nullptr, 0, 0, 0) ||
+                !::WinHttpReceiveResponse(req, nullptr)) {
+                error = "No connection to Hugging Face (error " + std::to_string(::GetLastError()) + ")";
+                return false;
+            }
+            DWORD code = 0, size = sizeof code;
+            ::WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &code, &size, nullptr);
+            status = static_cast<int>(code);
+            if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308) break;
+            wchar_t loc[4096] = {};
+            DWORD locSize = sizeof loc;
+            if (!::WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, nullptr, loc, &locSize, nullptr)) {
+                error = "Bad redirect from Hugging Face";
+                return false;
+            }
+            std::wstring l = loc;
+            if (l.rfind(L"https://", 0) == 0) {
+                size_t slash = l.find(L'/', 8);
+                host = l.substr(8, slash == std::wstring::npos ? std::wstring::npos : slash - 8);
+                target = slash == std::wstring::npos ? L"/" : l.substr(slash);
+            } else if (!l.empty() && l[0] == L'/') {
+                target = l;
+            } else {
+                error = "Bad redirect from Hugging Face";
+                return false;
+            }
         }
-        DWORD code = 0, size = sizeof code;
-        ::WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &code, &size, nullptr);
-        status = static_cast<int>(code);
         wchar_t len[32] = {};
         DWORD lenSize = sizeof len;
         if (::WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, nullptr, len, &lenSize, nullptr)) length = _wtof(len);
-        if (status == 401 || status == 403) error = "This repo needs a Hugging Face login (not supported yet)";
+        if (status == 401 || status == 403)
+            error = tok.empty() ? "This model is gated: accept its terms on its huggingface.co page, then add your token with TOKEN"
+                                : "No access: accept this model's terms on huggingface.co (or check your token)";
         else if (status == 404) error = "Not found on Hugging Face";
         else if (status >= 400) error = "Hugging Face answered " + std::to_string(status);
         return status < 400;
-    }
-    template <class Sink>
+    }    template <class Sink>
     bool read(Sink&& sink, std::string& error) {
         char buf[65536];
         for (;;) {
@@ -328,6 +409,17 @@ void Downloader::pause() {
 }
 
 bool Downloader::active() const { return m_->running; }
+
+void Downloader::showPaused(const std::string& repo, const ModelFile& file, double done) {
+    if (m_->running) return;
+    std::lock_guard<std::mutex> lock(m_->mutex);
+    m_->prog = Progress{};
+    m_->prog.repo = repo;
+    m_->prog.name = file.path.substr(file.path.find_last_of('/') + 1);
+    m_->prog.total = file.size;
+    m_->prog.done = done;
+    m_->prog.error = "Paused";
+}
 
 Downloader::Progress Downloader::progress() const {
     std::lock_guard<std::mutex> lock(m_->mutex);

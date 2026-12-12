@@ -23,6 +23,12 @@ struct ModelFile {
     std::string quant;
 };
 
+// Hugging Face access token, for gated repos. Sent to huggingface.co only.
+void setToken(const std::string& token);
+bool hasToken();
+bool saveToken(const std::wstring& file, const std::string& token);  // encrypted for this Windows user; "" deletes
+std::string loadToken(const std::wstring& file);
+
 bool search(const std::string& query, std::vector<Repo>& out, std::string& error);
 // GGUF model files in a repo (vision projectors left out), smallest first.
 bool listFiles(const std::string& repo, std::vector<ModelFile>& out, std::string& error);
@@ -38,6 +44,8 @@ public:
     // Resumes a .part left by an earlier pause.
     bool start(const std::string& repo, const ModelFile& file, const std::wstring& dir);
     void pause();  // stops; start() again resumes
+    // After a restart: shows a download left paused earlier, done bytes in.
+    void showPaused(const std::string& repo, const ModelFile& file, double done);
     bool active() const;
     struct Progress {
         std::string name, repo, error;

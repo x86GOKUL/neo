@@ -63,6 +63,7 @@ struct AppState {
     std::vector<ModelFile> models;
     int selected = -1;
     int gpuLayers = 99;
+    bool expertsOnCpu = false;  // MoE models: keep the experts in system RAM
     int context = 1;  // index into kContexts
     std::string loadedName;
 
@@ -74,6 +75,11 @@ struct AppState {
     chats::Chat cur;                   // the open chat's file and title (its turns live in `chat`)
     std::vector<chats::Chat> history;  // saved chats, newest first
     bool chatStreaming = false, chatGotText = false;
+    char systemPrompt[4096] = "";  // sent first in every chat (empty = none)
+    float temperature = 0.7f;
+    bool openChatSettings = false;
+    char tokenInput[512] = "";  // typed by the user in the TOKEN dialog, cleared after saving
+    bool openToken = false;
 
     // Compare mode: model B runs in a second llama-server.
     llm::Engine engineB;
@@ -85,7 +91,10 @@ struct AppState {
     };
     Side cmpA, cmpB;
     int cmpStage = 0;  // 0 idle, 1 A answering, 2 B answering, 5 warming A, 6 warming B
-    rt::Installer installer;  // first-run llama.cpp download
+    rt::Installer installer;  // first-run llama.cpp download, and updates
+    std::string runtimeTag;   // installed llama.cpp release ("" = unknown)
+    bool updateChecked = false, updating = false, updateDismissed = false;
+    std::string updateError;
     bool apiFixed = false;  // serve on port 8080 so other apps can find it
     std::string savedSettings;  // last written settings file contents
     double settingsTime = 0;
@@ -139,6 +148,13 @@ std::string toUtf8(const std::wstring& w) {
     std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
     ::WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
     return s;
+}
+
+std::wstring widen(const std::string& s) {
+    int n = ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+    return w;
 }
 
 bool exists(const std::wstring& p) { return ::GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
@@ -196,6 +212,7 @@ void findRuntime() {
         if (exists(base + L"\\runtime\\llama-server.exe")) {
             g->root = base;
             g->serverExe = base + L"\\runtime\\llama-server.exe";
+            g->runtimeTag = rt::installedTag(base + L"\\runtime");
             return;
         }
         if (exists(base + L"\\models")) g->root = base;
@@ -274,6 +291,8 @@ void autoSettings() {
             break;
         }
     if (f.maxContext < 4096) g->gpuLayers = f.verdict == gguf::Fit::Partial ? f.gpuLayers : (f.verdict == gguf::Fit::CpuOnly ? 0 : 99);
+    g->expertsOnCpu = f.expertsOnCpu;
+    if (f.expertsOnCpu) g->gpuLayers = 99;
 }
 
 // ---------------------------------------------------------------------------
@@ -291,9 +310,9 @@ void loadModel() {
     cfg.port = g->apiFixed ? kApiPort : 0;
     const ModelFile& m = g->models[static_cast<size_t>(g->selected)];
     g->loadedName = m.name;
-    g->predicted = m.info.ok ? gguf::estimate(m.info, m.bytes, cfg.context, 1e15, 1e15).gpuBytes : 0;
-    if (cfg.gpuLayers < 99 && m.info.ok && m.info.layers > 0)
-        g->predicted *= std::min(1.0, cfg.gpuLayers / static_cast<double>(m.info.layers));
+    cfg.expertsOnCpu = g->expertsOnCpu && m.info.experts > 0;
+    g->predicted = m.info.ok && cfg.gpuLayers > 0
+                       ? gguf::gpuBytesFor(m.info, m.bytes, cfg.context, cfg.gpuLayers, cfg.expertsOnCpu) : 0;
     g->measured = 0;
     g->vramBefore = -1;
     // The GPU is about to be used anyway, so reading it now (NVML) costs nothing.
@@ -327,6 +346,7 @@ void loadModelB() {
         gguf::Fit f = gguf::estimate(m.info, m.bytes, cfg.context, freeVramRaw(), freeRam());
         if (f.verdict == gguf::Fit::Partial) cfg.gpuLayers = f.gpuLayers;
         else if (f.verdict == gguf::Fit::CpuOnly || f.verdict == gguf::Fit::TooBig) cfg.gpuLayers = 0;
+        cfg.expertsOnCpu = f.expertsOnCpu;
     }
     g->layersB = cfg.gpuLayers;
     g->loadedB = m.name;
@@ -376,28 +396,76 @@ void runCompare() {
 
 std::wstring chatsDir() { return g->root + L"\\chats"; }
 
+// An unfinished download, so it can be resumed after a restart.
+std::string dlJson() {
+    hf::Downloader::Progress pr = g->downloader.progress();
+    bool keep = !g->dlDismissed && !pr.finished && !g->dlRepo.empty();
+    std::string parts;
+    for (const std::string& p : g->dlFile.parts) parts += (parts.empty() ? "" : "|") + p;
+    return "\",\"dlRepo\":\"" + llm::jsonEscape(keep ? g->dlRepo : "") + "\",\"dlParts\":\"" + llm::jsonEscape(keep ? parts : "") +
+           "\",\"dlSize\":\"" + (keep ? std::to_string(static_cast<long long>(g->dlFile.size)) : "0");
+}
+
+void restoreDownload(const std::string& s) {
+    std::string repo, parts, size;
+    if (!llm::jsonString(s, "dlRepo", repo) || repo.empty() || !llm::jsonString(s, "dlParts", parts)) return;
+    llm::jsonString(s, "dlSize", size);
+    hf::ModelFile f;
+    for (size_t at = 0; at <= parts.size();) {
+        size_t bar = parts.find('|', at);
+        if (bar == std::string::npos) bar = parts.size();
+        if (bar > at) f.parts.push_back(parts.substr(at, bar - at));
+        at = bar + 1;
+    }
+    if (f.parts.empty()) return;
+    f.path = f.parts[0];
+    f.size = std::atof(size.c_str());
+    double done = 0;
+    bool allThere = true;
+    for (const std::string& p : f.parts)
+        allThere = allThere && exists(g->root + L"\\models\\" + widen(p.substr(p.find_last_of('/') + 1)));
+    if (allThere) return;  // it finished after all
+    for (const std::string& p : f.parts) {  // finished parts, plus the one in progress
+        std::wstring path = g->root + L"\\models\\" + widen(p.substr(p.find_last_of('/') + 1));
+        WIN32_FILE_ATTRIBUTE_DATA a;
+        for (const std::wstring& candidate : {path, path + L".part"})
+            if (::GetFileAttributesExW(candidate.c_str(), GetFileExInfoStandard, &a))
+                done += static_cast<double>((static_cast<unsigned long long>(a.nFileSizeHigh) << 32) | a.nFileSizeLow);
+    }
+    if (done <= 0) return;  // nothing on disk any more
+    g->dlRepo = repo;
+    g->dlFile = f;
+    g->dlDismissed = false;
+    g->downloader.showPaused(repo, f, done);
+}
+
 // Settings: settings.json next to chats\ and models\, written whenever one changes.
 std::string settingsJson() {
     auto name = [](int i) { return i >= 0 && i < static_cast<int>(g->models.size()) ? g->models[static_cast<size_t>(i)].name : std::string(); };
-    return "{\"dark\":" + std::to_string(g->dark ? 1 : 0) + ",\"gpuLayers\":" + std::to_string(g->gpuLayers) +
+    return "{\"dark\":" + std::to_string(g->dark ? 1 : 0) + ",\"gpuLayers\":" + std::to_string(g->gpuLayers) + ",\"cpuMoe\":" + std::to_string(g->expertsOnCpu ? 1 : 0) +
            ",\"context\":" + std::to_string(kContexts[g->context]) + ",\"apiFixed\":" + std::to_string(g->apiFixed ? 1 : 0) +
-           ",\"model\":\"" + llm::jsonEscape(name(g->selected)) + "\",\"modelB\":\"" + llm::jsonEscape(name(g->selB)) + "\"}\n";
+           ",\"temperature\":" + std::to_string(g->temperature) + ",\"system\":\"" + llm::jsonEscape(g->systemPrompt) +
+           dlJson() + "\",\"model\":\"" + llm::jsonEscape(name(g->selected)) + "\",\"modelB\":\"" + llm::jsonEscape(name(g->selB)) + "\"}\n";
 }
 
 void loadSettings() {
     FILE* f = _wfopen((g->root + L"\\settings.json").c_str(), L"rb");
     if (!f) return;
-    char buf[4096];
+    char buf[16384];
     std::string s(buf, std::fread(buf, 1, sizeof buf, f));
     std::fclose(f);
     double v = 0;
     std::string name;
     if (llm::jsonNumber(s, "dark", v)) g->dark = v != 0;
     if (llm::jsonNumber(s, "gpuLayers", v)) g->gpuLayers = std::clamp(static_cast<int>(v), 0, 99);
+    if (llm::jsonNumber(s, "cpuMoe", v)) g->expertsOnCpu = v != 0;
     if (llm::jsonNumber(s, "context", v))
         for (int i = 0; i < kNumContexts; ++i)
             if (kContexts[i] == static_cast<int>(v)) g->context = i;
     if (llm::jsonNumber(s, "apiFixed", v)) g->apiFixed = v != 0;
+    restoreDownload(s);
+    if (llm::jsonNumber(s, "temperature", v)) g->temperature = std::clamp(static_cast<float>(v), 0.0f, 2.0f);
+    if (llm::jsonString(s, "system", name)) std::snprintf(g->systemPrompt, sizeof g->systemPrompt, "%s", name.c_str());
     for (size_t i = 0; i < g->models.size(); ++i) {
         if (llm::jsonString(s, "model", name) && g->models[i].name == name) g->selected = static_cast<int>(i);
         if (llm::jsonString(s, "modelB", name) && g->models[i].name == name) g->selB = static_cast<int>(i);
@@ -486,21 +554,47 @@ void pumpStreams() {
     }
 }
 
+// Sends the chat so far (system prompt first) and starts streaming a reply.
+bool startReply() {
+    std::vector<llm::Message> history;
+    if (g->systemPrompt[0]) history.push_back({"system", g->systemPrompt});
+    for (const ChatLine& c : g->chat) history.push_back(c.msg);
+    if (!g->engine.generate(history, g->temperature)) return false;
+    g->chat.push_back({{"assistant", ""}, {}});
+    g->chatStreaming = true;
+    g->scrollDown = true;
+    return true;
+}
+
 void send() {
     std::string text = g->input;
     while (!text.empty() && (text.back() == ' ' || text.back() == '\n')) text.pop_back();
     if (text.empty() || g->engine.busy() || g->engine.state() != llm::State::Ready) return;
     g->chat.push_back({{"user", text}, {}});
     saveChat();
-    std::vector<llm::Message> history;
-    for (const ChatLine& c : g->chat) history.push_back(c.msg);
-    if (g->engine.generate(history)) {
-        g->chat.push_back({{"assistant", ""}, {}});
-        g->chatStreaming = true;
-        g->input.clear();
-        g->scrollDown = true;
-    }
+    if (startReply()) g->input.clear();
     g->focusInput = true;
+}
+
+// Asks the model again for the last reply.
+void regenerate() {
+    if (g->chatStreaming || g->engine.busy() || g->chat.size() < 2 || g->chat.back().msg.role != "assistant") return;
+    g->chat.pop_back();
+    startReply();
+}
+
+// Takes the last message back into the input box (its reply goes too), to fix and resend.
+void editLast() {
+    if (g->chatStreaming || g->engine.busy()) return;
+    for (size_t i = g->chat.size(); i-- > 0;) {
+        if (g->chat[i].msg.role != "user") continue;
+        g->input = g->chat[i].msg.content;
+        g->chat.resize(i);
+        if (g->chat.empty()) newChat();
+        else saveChat();
+        g->focusInput = true;
+        return;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -637,6 +731,97 @@ void runtimeSetup(float cw) {
     ImGui::Dummy(ImVec2(0, S(4)));
 }
 
+// Deletes a folder and everything in it, for good (our own runtime files).
+bool deleteTree(const std::wstring& dir) {
+    if (!exists(dir)) return true;
+    std::wstring from = dir + L'\0';
+    SHFILEOPSTRUCTW op{};
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.c_str();
+    op.fFlags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+    return ::SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+}
+
+// llama.cpp updates: looked up once per start. The new build unpacks into
+// runtime_new\ next to the working one, and swaps in once no model is loaded.
+void runtimeUpdate(float cw) {
+    using St = rt::Installer::Stage;
+    const neo::Theme& t = T();
+    if (!g->updateChecked) {
+        g->updateChecked = true;
+        std::vector<std::string> names;
+        for (const sys::GpuInfo& gi : g->sampler.info().gpus) names.push_back(gi.name);
+        g->installer.check(rt::detect(names, nvgpu::cudaDriverVersion()));
+    }
+    rt::Installer::Status s = g->installer.status();
+    if (g->updateDismissed && !g->updating) return;
+    if (s.stage == St::Checking || s.stage == St::Idle) return;
+    if (!g->updating && (s.stage != St::Found || s.tag == g->runtimeTag)) return;  // up to date, or offline
+    float bw = cw - T().hoverLift - shadow();
+    std::wstring live = g->root + L"\\runtime", fresh = g->root + L"\\runtime_new";
+    auto off = [](llm::State x) { return x == llm::State::Stopped || x == llm::State::Failed; };
+    bool engineOff = off(g->engine.state()) && off(g->engineB.state());
+    ImGui::PushTextWrapPos(ImGui::GetCursorScreenPos().x + cw);
+    ui::Badge("UPDATE", kBlue);
+    ImGui::SameLine();
+    if (s.stage == St::Found) {
+        std::string size = sys::formatBytes(s.total);
+        ImGui::Text("llama.cpp %s is out (you have %s).", s.tag.c_str(), g->runtimeTag.empty() ? "an unknown build" : g->runtimeTag.c_str());
+        float half = (bw - t.spacing - T().hoverLift - shadow()) / 2;
+        std::string label = "UPDATE  (" + size + ")##rtu";
+        if (ui::Button(label.c_str(), kGreen, ImVec2(half, 0))) {
+            deleteTree(fresh);
+            g->updating = true;
+            g->updateError.clear();
+            g->installer.install(fresh);
+        }
+        ImGui::SameLine();
+        if (ui::Button("LATER##rtu", t.surface, ImVec2(half, 0))) g->updateDismissed = true;
+    } else if (s.stage == St::Downloading) {
+        char line[160];
+        std::snprintf(line, sizeof line, "%s %s / %s", s.tag.c_str(), sys::formatBytes(s.done).c_str(), sys::formatBytes(s.total).c_str());
+        ImGui::TextUnformatted("Downloading the new llama.cpp...");
+        ui::ProgressBar(s.total > 0 ? static_cast<float>(s.done / s.total) : 0.0f, line, bw);
+        if (ui::Button("CANCEL##rtu", t.danger, ImVec2(bw, 0))) {
+            g->installer.cancel();
+            deleteTree(fresh);
+            g->updating = false;
+            g->updateDismissed = true;
+        }
+    } else if (s.stage == St::Unpacking) {
+        ImGui::TextUnformatted("Unpacking the new llama.cpp...");
+    } else if (s.stage == St::Done) {
+        if (!engineOff) {
+            ImGui::TextUnformatted("Ready: unload the model to switch to the new llama.cpp.");
+        } else {
+            // Swap: runtime -> runtime_old, runtime_new -> runtime, then delete the old one.
+            std::wstring old = g->root + L"\\runtime_old";
+            deleteTree(old);
+            bool ok = ::MoveFileExW(live.c_str(), old.c_str(), 0) != 0;
+            if (ok && !::MoveFileExW(fresh.c_str(), live.c_str(), 0)) {
+                ::MoveFileExW(old.c_str(), live.c_str(), 0);  // put the working one back
+                ok = false;
+            }
+            if (ok) deleteTree(old);
+            g->updating = false;
+            g->updateDismissed = true;
+            g->updateError = ok ? "" : "Could not swap in the new llama.cpp (a file is in use). It's in runtime_new\\.";
+            findRuntime();
+        }
+    } else if (s.stage == St::Failed) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::ToImVec4(t.danger.darken(g->dark ? 0.0f : 0.3f)));
+        ImGui::TextWrapped("Update failed: %s", s.error.c_str());
+        ImGui::PopStyleColor();
+        if (ui::Button("OK##rtu", t.surface, ImVec2(bw, 0))) {
+            deleteTree(fresh);
+            g->updating = false;
+            g->updateDismissed = true;
+        }
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::Dummy(ImVec2(0, S(4)));
+}
+
 void modelCard(float width, float height) {
     const neo::Theme& t = T();
     ui::BeginCard("MODEL", width, kOrange);
@@ -647,6 +832,12 @@ void modelCard(float width, float height) {
     bool loaded = st == llm::State::Ready || busyLoading;
 
     if (g->serverExe.empty()) runtimeSetup(cw);
+    else runtimeUpdate(cw);
+    if (!g->updateError.empty()) {
+        ImGui::PushTextWrapPos(ImGui::GetCursorScreenPos().x + cw);
+        ImGui::TextWrapped("%s", g->updateError.c_str());
+        ImGui::PopTextWrapPos();
+    }
 
     ui::BeginDisabled(loaded);
     ImGui::TextDisabled("GPU LAYERS  (99 = ALL ON GPU, 0 = CPU ONLY)");
@@ -666,13 +857,21 @@ void modelCard(float width, float height) {
         if (ui::Button(label, g->context == i ? t.primary : t.surface, ImVec2(ctxW, 0))) g->context = i;
     }
     ui::EndDisabled();
+    if (sel && sel->info.experts > 0) {
+        ui::BeginDisabled(loaded);
+        ui::Toggle("MOE EXPERTS IN SYSTEM RAM##moe", &g->expertsOnCpu, kBlue);
+        ui::EndDisabled();
+    }
     // The fit at these settings, for the selected model.
     if (sel && sel->info.ok && !loaded) {
         gguf::Fit f = fitFor(sel->info, sel->bytes, kContexts[g->context]);
         ui::Badge(gguf::verdictText(f.verdict), verdictColor(f.verdict));
         ImGui::SameLine();
         ImGui::PushTextWrapPos(at.x + cw);
-        if (f.verdict == gguf::Fit::Partial)
+        if (f.verdict == gguf::Fit::Partial && f.expertsOnCpu)
+            ImGui::TextWrapped("Fits with the MoE experts in system RAM (AUTO sets it). Needs %s of %s free",
+                               gb(f.gpuBytes).c_str(), gb(freeVram()).c_str());
+        else if (f.verdict == gguf::Fit::Partial)
             ImGui::TextWrapped("%d of %d layers fit on the GPU at this context (slower). Free: %s", f.gpuLayers,
                                sel->info.layers, gb(freeVram()).c_str());
         else if (f.verdict == gguf::Fit::Fits || f.verdict == gguf::Fit::Tight)
@@ -826,6 +1025,8 @@ void historyColumn(float width, float height) {
     ui::BeginDisabled(busy || g->chat.empty());
     if (ui::Button("NEW CHAT", kGreen, ImVec2(width - T().hoverLift - shadow(), 0))) newChat();
     ui::EndDisabled();
+    if (ui::Button(g->systemPrompt[0] ? "SETTINGS  *##cs" : "SETTINGS##cs", t.surface, ImVec2(width - T().hoverLift - shadow(), 0)))
+        g->openChatSettings = true;
     float listH = top + height - ImGui::GetCursorScreenPos().y - shadow();
     ImGui::BeginChild("##hist", ImVec2(width - shadow(), listH), ImGuiChildFlags_Borders);
     if (g->history.empty()) {
@@ -859,6 +1060,33 @@ void historyColumn(float width, float height) {
     if (!toDelete.empty()) deleteChat(toDelete);
 }
 
+void chatSettings() {
+    const neo::Theme& t = T();
+    if (g->openChatSettings) {
+        ImGui::OpenPopup("CHAT SETTINGS");
+        g->openChatSettings = false;
+    }
+    float w = S(620);
+    ImGui::SetNextWindowSize(ImVec2(w, 0));
+    if (!ImGui::BeginPopupModal("CHAT SETTINGS", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) return;
+    float inner = ImGui::GetContentRegionAvail().x;
+    ImGui::TextDisabled("SYSTEM PROMPT  (the model follows it in every reply; empty = none)");
+    ImGui::InputTextMultiline("##sys", g->systemPrompt, sizeof g->systemPrompt, ImVec2(inner, S(150)));
+    ImGui::TextDisabled("TEMPERATURE  (0 = focused and repeatable, higher = more varied)");
+    ui::SliderFloat("##temp", &g->temperature, 0.0f, 2.0f, "%.2f", inner - T().hoverLift - shadow());
+    ImGui::TextDisabled("Both apply from the next message, in every chat.");
+    float bw = S(120);
+    if (ui::Button("RESET##cs", t.surface, ImVec2(bw, 0))) {
+        g->systemPrompt[0] = 0;
+        g->temperature = 0.7f;
+    }
+    ImGui::SameLine(inner - bw - T().hoverLift - shadow());
+    if (ui::Button("DONE##cs", kGreen, ImVec2(bw, 0)) ||
+        (ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsAnyItemActive()))  // Esc in a text box undoes the typing instead
+        ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
 void chatCard(float width, float height) {
     const neo::Theme& t = T();
     ui::BeginCard("CHAT", width, kPink);
@@ -889,6 +1117,16 @@ void chatCard(float width, float height) {
         if (!user && c.stats.done && c.stats.tokens > 0) {
             ImGui::SameLine();
             ImGui::TextDisabled("%.1f tok/s  /  %d tokens", c.stats.tokensPerSec, c.stats.tokens);
+        }
+        // Actions on the newest messages: edit the last question, regenerate the last reply.
+        bool idle = !streaming && !g->engine.busy();
+        bool lastUser = user && (i + 1 == g->chat.size() || (i + 2 == g->chat.size()));
+        bool lastReply = !user && i + 1 == g->chat.size();
+        if (idle && (lastUser || (lastReply && st == llm::State::Ready))) {
+            float bw = S(120);
+            ImGui::SameLine(rw - bw - S(30));
+            if (lastUser && ui::Button("EDIT##msg", t.surface, ImVec2(bw, 0))) editLast();
+            if (lastReply && ui::Button("REGENERATE##msg", t.surface, ImVec2(bw, 0))) regenerate();
         }
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + rw - S(40));
         if (c.msg.content.empty() && streaming && i + 1 == g->chat.size()) ImGui::TextDisabled("thinking...");
@@ -940,6 +1178,7 @@ void chatCard(float width, float height) {
         ui::EndDisabled();
     }
     ImGui::EndGroup();
+    chatSettings();
 
     ImGui::SetCursorScreenPos(at);
     ImGui::Dummy(ImVec2(cw, height));
@@ -1135,12 +1374,6 @@ bool haveLocally(const std::string& path) {
     return false;
 }
 
-std::wstring widen(const std::string& s) {
-    int n = ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
-    ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
-    return w;
-}
 
 void startDownload(const std::string& repo, const hf::ModelFile& f) {
     ::CreateDirectoryW((g->root + L"\\models").c_str(), nullptr);
@@ -1237,6 +1470,55 @@ void downloadBar(float width) {
     ImGui::Dummy(ImVec2(0, 0));
 }
 
+// Hugging Face token for gated models. The user pastes it; it's stored
+// encrypted for this Windows user and sent to huggingface.co only.
+void tokenDialog() {
+    const neo::Theme& t = T();
+    if (g->openToken) {
+        ImGui::OpenPopup("HUGGING FACE TOKEN");
+        g->openToken = false;
+    }
+    ImGui::SetNextWindowSize(ImVec2(S(620), 0));
+    if (!ImGui::BeginPopupModal("HUGGING FACE TOKEN", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) return;
+    float inner = ImGui::GetContentRegionAvail().x;
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("Some models (Llama, Gemma...) are gated: accept their terms on the model's huggingface.co page, then "
+                        "paste a read token from huggingface.co/settings/tokens here. It's stored encrypted for your "
+                        "Windows account and only sent to huggingface.co.");
+    ImGui::PopTextWrapPos();
+    ImGui::Text(hf::hasToken() ? "A token is saved." : "No token saved.");
+    ImGui::SetNextItemWidth(inner);
+    ImGui::InputTextWithHint("##tok", "hf_...", g->tokenInput, sizeof g->tokenInput, ImGuiInputTextFlags_Password);
+    float bw = S(120), lift = T().hoverLift + shadow();
+    std::string typed = g->tokenInput;
+    while (!typed.empty() && (typed.back() == ' ' || typed.back() == '\n' || typed.back() == '\r')) typed.pop_back();
+    while (!typed.empty() && typed.front() == ' ') typed.erase(0, 1);
+    bool done = false;
+    ui::BeginDisabled(typed.empty());
+    if (ui::Button("SAVE##tok", kGreen, ImVec2(bw, 0))) {
+        hf::setToken(typed);
+        hf::saveToken(g->root + L"\\hf_token.bin", typed);
+        done = true;
+    }
+    ui::EndDisabled();
+    ImGui::SameLine();
+    ui::BeginDisabled(!hf::hasToken());
+    if (ui::Button("REMOVE##tok", t.danger, ImVec2(bw, 0))) {
+        hf::setToken("");
+        hf::saveToken(g->root + L"\\hf_token.bin", "");
+        done = true;
+    }
+    ui::EndDisabled();
+    ImGui::SameLine(inner - bw - lift + T().hoverLift);
+    if (ui::Button("CLOSE##tok", t.surface, ImVec2(bw, 0)) || (ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsAnyItemActive()))
+        done = true;
+    if (done) {
+        ::SecureZeroMemory(g->tokenInput, sizeof g->tokenInput);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 void findCard(float width, float height) {
     const neo::Theme& t = T();
     ui::BeginCard("FIND MODELS  /  HUGGING FACE", width, kPink);
@@ -1262,13 +1544,17 @@ void findCard(float width, float height) {
     }
     float btnW = S(110);
     float lift = T().hoverLift + shadow();
+    float tokW = S(110);
     bool enter = ui::InputText("##q", &g->query, "Search models, e.g. qwen 7b instruct, llama 3.1, gemma",
-                               cw - btnW - t.spacing - 2 * lift, ImGuiInputTextFlags_EnterReturnsTrue);
+                               cw - btnW - tokW - 2 * t.spacing - 3 * lift, ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
     bool searching = g->searchJob.valid();
     ui::BeginDisabled(searching);
     if (ui::Button(searching ? "..." : "SEARCH", kBlue, ImVec2(btnW, 0)) || (enter && !searching)) startSearch();
     ui::EndDisabled();
+    ImGui::SameLine();
+    if (ui::Button(hf::hasToken() ? "TOKEN  *##hf" : "TOKEN##hf", t.surface, ImVec2(tokW, 0))) g->openToken = true;
+    tokenDialog();
 
     float listH = at.y + height - ImGui::GetCursorScreenPos().y - shadow();
     float leftW = std::floor(cw * 0.38f);
@@ -1324,7 +1610,8 @@ void findCard(float width, float height) {
             if (d.info.ok) {
                 gguf::Fit fit = fitFor(d.info, f.size, ctx);
                 std::string v = gguf::verdictText(fit.verdict);
-                if (fit.verdict == gguf::Fit::Partial)  // layers on the GPU, e.g. "PARTIAL 24/32"
+                if (fit.expertsOnCpu) v = "MOE ON CPU";
+                else if (fit.verdict == gguf::Fit::Partial)  // layers on the GPU, e.g. "PARTIAL 24/32"
                     v += " " + std::to_string(fit.gpuLayers) + "/" + std::to_string(d.info.layers);
                 Vec2 bs = neo::badgeSize(p, t, v.c_str());
                 neo::drawBadge(p, t, {r0.x + S(180), std::round(r0.y + (rowH - bs.y) * 0.5f), bs.x, bs.y}, v.c_str(),
@@ -1502,6 +1789,7 @@ void AppInit(float dpiScale, int argc, char** argv) {
     findRuntime();
     scanModels();
     loadSettings();
+    hf::setToken(hf::loadToken(g->root + L"\\hf_token.bin"));
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--dark") == 0) g->dark = true;
     applyTheme();

@@ -8,3 +8,4 @@ chats/
 settings.json
 *.old.exe
 brute_sys_*.csv
+hf_token.bin

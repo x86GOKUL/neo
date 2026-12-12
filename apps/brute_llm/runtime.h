@@ -28,6 +28,9 @@ std::vector<Asset> pick(const std::vector<Asset>& assets, Flavor& flavor);
 // else the newest with any Windows build. Some releases carry no builds at all.
 bool pickRelease(const std::string& listJson, Flavor& flavor, std::string& tag, std::vector<Asset>& out);
 
+// The release tag install() wrote into dir\VERSION.txt, or "" if unknown.
+std::string installedTag(const std::wstring& dir);
+
 class Installer {
 public:
     Installer();

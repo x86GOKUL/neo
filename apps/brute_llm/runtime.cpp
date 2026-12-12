@@ -321,8 +321,66 @@ void Installer::install(const std::wstring& dir) {
         if (m_->stop) m_->set(Stage::Failed, "Cancelled");
         else if (ok && ::GetFileAttributesW((dir + L"\\llama-server.exe").c_str()) == INVALID_FILE_ATTRIBUTES)
             m_->set(Stage::Failed, "The download did not contain llama-server.exe");
-        else m_->set(ok ? Stage::Done : Stage::Failed, error);
+        else {
+            if (ok) {  // remember what's installed, for the update check
+                std::string tag, flavor;
+                {
+                    std::lock_guard<std::mutex> lock(m_->mutex);
+                    tag = m_->st.tag;
+                    flavor = flavorName(m_->st.flavor);
+                }
+                if (FILE* v = _wfopen((dir + L"\\VERSION.txt").c_str(), L"wb")) {
+                    std::fprintf(v, "%s %s\n", tag.c_str(), flavor.c_str());
+                    std::fclose(v);
+                }
+            }
+            m_->set(ok ? Stage::Done : Stage::Failed, error);
+        }
     });
+}
+
+std::string installedTag(const std::wstring& dir) {
+    char buf[128] = {};
+    if (FILE* f = _wfopen((dir + L"\\VERSION.txt").c_str(), L"rb")) {
+        buf[std::fread(buf, 1, sizeof buf - 1, f)] = 0;
+        std::fclose(f);
+    }
+    std::string s = buf;
+    size_t end = s.find_first_of(" \r\n");
+    if (!s.empty()) return s.substr(0, end);
+    // Not installed by us: ask llama-server ("version: ... (build 13171, ...)") and remember it.
+    std::wstring cmd = L"\"" + dir + L"\\llama-server.exe\" --version";
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!::CreatePipe(&rd, &wr, &sa, 0)) return {};
+    ::SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = wr;
+    PROCESS_INFORMATION pi{};
+    bool started = ::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi);
+    ::CloseHandle(wr);
+    std::string out;
+    if (started) {
+        char chunk[512];
+        DWORD n = 0;
+        while (out.size() < 8192 && ::ReadFile(rd, chunk, sizeof chunk, &n, nullptr) && n > 0) out.append(chunk, n);
+        if (::WaitForSingleObject(pi.hProcess, 5000) == WAIT_TIMEOUT) ::TerminateProcess(pi.hProcess, 1);
+        ::CloseHandle(pi.hProcess);
+        ::CloseHandle(pi.hThread);
+    }
+    ::CloseHandle(rd);
+    size_t at = out.find("build ");
+    if (at == std::string::npos) return {};
+    int build = std::atoi(out.c_str() + at + 6);
+    if (build <= 0) return {};
+    std::string tag = "b" + std::to_string(build);
+    if (FILE* v = _wfopen((dir + L"\\VERSION.txt").c_str(), L"wb")) {
+        std::fprintf(v, "%s\n", tag.c_str());
+        std::fclose(v);
+    }
+    return tag;
 }
 
 void Installer::cancel() {

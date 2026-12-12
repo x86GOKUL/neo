@@ -78,6 +78,19 @@ struct Reader {
     }
 };
 
+// Bytes for n elements of a ggml tensor type, or -1 if the type is unknown.
+double tensorBytes(std::uint32_t type, double n) {
+    struct B { int block, bytes; };
+    static const B kTypes[] = {
+        {1, 4}, {1, 2}, {32, 18}, {32, 20}, {0, 0}, {0, 0}, {32, 22}, {32, 24}, {32, 34}, {32, 36},  // 0-9
+        {256, 84}, {256, 110}, {256, 144}, {256, 176}, {256, 210}, {256, 292},                         // 10-15 K-quants
+        {256, 66}, {256, 74}, {256, 98}, {256, 50}, {32, 18}, {256, 110}, {256, 82}, {256, 136},       // 16-23 IQ
+        {1, 1}, {1, 2}, {1, 4}, {1, 8}, {1, 8}, {256, 56}, {1, 2},                                     // 24-30
+        {0, 0}, {0, 0}, {0, 0}, {256, 54}, {256, 66}, {0, 0}, {0, 0}, {0, 0}, {32, 17}};               // 31-39
+    if (type >= sizeof kTypes / sizeof kTypes[0] || kTypes[type].block == 0) return -1;
+    return n / kTypes[type].block * kTypes[type].bytes;
+}
+
 bool endsWith(const std::string& s, const std::string& tail) {
     return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
 }
@@ -92,7 +105,7 @@ Parse parse(const std::uint8_t* data, std::size_t size, Info& out) {
     r.pos = 4;
     std::uint32_t version = r.get<std::uint32_t>();
     if (version < 2 || version > 3) return Parse::Invalid;
-    r.get<std::uint64_t>();  // tensor count
+    std::uint64_t tensorCount = r.get<std::uint64_t>();
     std::uint64_t kvCount = r.get<std::uint64_t>();
     int kvHeadsScalar = -1;
     auto haveCore = [&] { return !out.arch.empty() && out.layers > 0 && out.embd > 0 && out.heads > 0; };
@@ -126,7 +139,6 @@ Parse parse(const std::uint8_t* data, std::size_t size, Info& out) {
         } else if (key == "tokenizer.ggml.tokens" && t == Arr) {
             r.get<std::uint32_t>();
             out.vocab = r.get<std::uint64_t>();
-            if (haveCore()) break;  // the rest is tokenizer data we don't need
             r.pos -= 12;
             r.skip(t);
         } else {
@@ -135,6 +147,41 @@ Parse parse(const std::uint8_t* data, std::size_t size, Info& out) {
         if (r.short_) break;
     }
     if (!haveCore()) return r.short_ ? Parse::NeedMore : Parse::Invalid;
+    // The tensor table: name, dims, type, offset for each tensor.
+    if (!r.short_) {
+        bool known = true, hasOutput = false;
+        double layers = 0, experts = 0, output = 0, input = 0;
+        for (std::uint64_t i = 0; i < tensorCount && !r.short_; ++i) {
+            std::string name = r.str();
+            std::uint32_t dims = r.get<std::uint32_t>();
+            double n = 1;
+            for (std::uint32_t d = 0; d < dims && d < 8; ++d) n *= static_cast<double>(r.get<std::uint64_t>());
+            std::uint32_t type = r.get<std::uint32_t>();
+            r.get<std::uint64_t>();  // offset
+            if (r.short_ || dims > 8) break;
+            double bytes = tensorBytes(type, n);
+            if (bytes < 0) known = false;
+            if (name.compare(0, 4, "blk.") == 0) {
+                layers += bytes;
+                if (name.find("_exps") != std::string::npos) experts += bytes;
+            } else if (name.compare(0, 6, "output") == 0) {
+                output += bytes;
+                hasOutput = hasOutput || name == "output.weight";
+            } else if (name.compare(0, 9, "token_emb") == 0) {
+                input += bytes;
+            } else {
+                output += bytes;  // other small tensors (norms, rope factors) sit with the output
+            }
+        }
+        if (!r.short_ && known && layers > 0) {
+            out.tensors = true;
+            out.layerBytes = layers;
+            out.expertBytes = experts;
+            out.outputBytes = output;
+            out.inputBytes = input;
+            out.tiedOutput = !hasOutput;
+        }
+    }
     if (kvHeadsScalar >= 0) out.kvHeadsTotal = static_cast<double>(kvHeadsScalar) * out.layers;
     else if (kvHeadsScalar == -1) out.kvHeadsTotal = static_cast<double>(out.heads) * out.layers;  // no GQA
     if (out.headDimK <= 0) out.headDimK = out.embd / out.heads;
@@ -154,50 +201,98 @@ bool readFile(const std::wstring& path, Info& out) {
         std::size_t got = std::fread(buf.data() + have, 1, want - have, f);
         buf.resize(have + got);
         res = parse(buf.data(), buf.size(), out);
+        if (res == Parse::Ok && !out.tensors) res = Parse::NeedMore;  // read on, for the tensor table
         if (got < want - have) break;  // end of file
     }
     std::fclose(f);
-    return res == Parse::Ok;
+    return out.ok;
 }
 
 double kvBytesPerToken(const Info& m) {
     return m.kvHeadsTotal * (m.headDimK + m.headDimV) * 2.0;  // f16 keys + values
 }
 
+namespace {
+// Where the bytes of a model go, at one context length.
+struct Parts {
+    double layers = 0, output = 0, input = 0, experts = 0;  // weights
+    double kv = 0, ovFixed = 0, ovFull = 0, ovPart = 0;
+};
+Parts partsOf(const Info& m, double weightBytes, int context) {
+    const double MiB = 1024.0 * 1024.0;
+    Parts p;
+    // Weights: exact from the tensor table; without it, assume all of the file goes to the GPU.
+    p.layers = weightBytes;
+    if (m.tensors) {
+        p.layers = m.layerBytes;
+        p.output = m.outputBytes + (m.tiedOutput ? m.inputBytes : 0);  // tied: the embedding is copied up
+        p.input = m.inputBytes;                                        // stays in system RAM
+        p.experts = m.expertBytes;
+    }
+    // Runtime and working buffers, measured with llama.cpp b13171 (CUDA, RTX 4060):
+    // all on the GPU, about 90 MiB + 56 KiB per embedding dim + 1 KiB per context token.
+    // With the output head left in system RAM (partial offload) the compute
+    // buffer grows by about 100 MiB + 36 KiB per dim. Within 1% on Qwen2.5 0.5B/1.5B.
+    p.kv = kvBytesPerToken(m) * context;
+    p.ovFixed = 90 * MiB + m.embd * 57344.0;
+    p.ovFull = p.ovFixed + context * 1024.0;
+    p.ovPart = p.ovFull + 101 * MiB + m.embd * 36864.0;
+    return p;
+}
+}  // namespace
+
+double gpuBytesFor(const Info& m, double weightBytes, int context, int gpuLayers, bool expertsOnCpu) {
+    if (!m.ok || m.layers <= 0) return 0;
+    Parts p = partsOf(m, weightBytes, context);
+    if (gpuLayers >= m.layers) {
+        if (expertsOnCpu && p.experts > 0) return p.layers - p.experts + p.output + p.kv + p.ovPart;
+        return p.layers + p.output + p.kv + p.ovFull;
+    }
+    return gpuLayers * (p.layers + p.kv) / m.layers + p.ovPart;
+}
+
 Fit estimate(const Info& m, double weightBytes, int context, double freeVram, double freeRam) {
     Fit f;
     if (!m.ok || m.layers <= 0) return f;
-    const double MiB = 1024.0 * 1024.0;
+    const double safety = 256 * 1024.0 * 1024.0;  // keep some VRAM for the desktop and other apps
+    Parts p = partsOf(m, weightBytes, context);
     double kvTok = kvBytesPerToken(m);
-    // Working buffers and runtime: a fixed part plus a part that grows with the
-    // model's width and vocabulary. Calibrated to stay a little above measured use.
-    double overhead = 150 * MiB + static_cast<double>(m.vocab) * 512.0 + m.embd * 2048.0;
-    f.overheadBytes = overhead;
-    double safety = 256 * MiB;  // keep some VRAM for the desktop and other apps
-    f.kvBytes = kvTok * context;
-    f.gpuBytes = weightBytes + f.kvBytes + overhead;
-    double room = freeVram - overhead;
-    double perLayer = (weightBytes + f.kvBytes) / m.layers;
-    f.maxContext = kvTok > 0 ? static_cast<int>(std::max(0.0, (freeVram - safety - overhead - weightBytes) / kvTok)) : 0;
+    f.kvBytes = p.kv;
+    f.overheadBytes = p.ovFull;
+    f.gpuBytes = gpuBytesFor(m, weightBytes, context, m.layers, false);
+    double perLayer = (p.layers + p.kv) / m.layers;
+    f.maxContext = kvTok > 0 ? static_cast<int>(std::max(0.0, (freeVram - safety - p.ovFixed - p.layers - p.output) / (kvTok + 1024.0))) : 0;
     if (m.trainedContext > 0) f.maxContext = std::min(f.maxContext, m.trainedContext);
     f.maxContext = f.maxContext / 1024 * 1024;
+    f.gpuLayers = m.layers;
     if (f.gpuBytes + safety <= freeVram) {
         f.verdict = Fit::Fits;
-        f.gpuLayers = m.layers;
-    } else if (f.gpuBytes <= freeVram) {
-        f.verdict = Fit::Tight;
-        f.gpuLayers = m.layers;
-    } else {
-        f.gpuLayers = perLayer > 0 ? std::clamp(static_cast<int>((room - safety) / perLayer), 0, m.layers - 1) : 0;
-        double cpuPart = (weightBytes + f.kvBytes) - f.gpuLayers * perLayer;  // what stays in system RAM
-        if (cpuPart + safety > freeRam) f.verdict = Fit::TooBig;
-        else if (f.gpuLayers > 0) f.verdict = Fit::Partial;
-        else f.verdict = weightBytes + f.kvBytes + safety <= freeRam ? Fit::CpuOnly : Fit::TooBig;
-        f.gpuBytes = f.gpuLayers * perLayer + overhead;
+        return f;
     }
+    if (f.gpuBytes <= freeVram) {
+        f.verdict = Fit::Tight;
+        return f;
+    }
+    // MoE: experts in system RAM and everything else on the GPU. Usually much
+    // faster than splitting whole layers, since only a few experts run per token.
+    if (p.experts > 0) {
+        double gpu = gpuBytesFor(m, weightBytes, context, m.layers, true);
+        if (gpu + safety <= freeVram && p.experts + p.input + safety <= freeRam) {
+            f.verdict = Fit::Partial;
+            f.expertsOnCpu = true;
+            f.gpuBytes = gpu;
+            f.overheadBytes = p.ovPart;
+            return f;
+        }
+    }
+    f.gpuLayers = perLayer > 0 ? std::clamp(static_cast<int>((freeVram - safety - p.ovPart) / perLayer), 0, m.layers - 1) : 0;
+    double cpuPart = p.input + p.output + (m.layers - f.gpuLayers) * perLayer;  // what stays in system RAM
+    if (cpuPart + safety > freeRam) f.verdict = Fit::TooBig;
+    else f.verdict = f.gpuLayers > 0 ? Fit::Partial : Fit::CpuOnly;
+    f.gpuBytes = gpuBytesFor(m, weightBytes, context, f.gpuLayers, false);
+    f.overheadBytes = p.ovPart;
     return f;
 }
-
 const char* verdictText(Fit::Verdict v) {
     switch (v) {
     case Fit::Fits: return "FITS";

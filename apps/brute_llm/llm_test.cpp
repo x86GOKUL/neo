@@ -66,6 +66,18 @@ static void testGgufAndFit() {
     CHECK(gguf::estimate(m, 4.9 * GB, 4096, 0.3 * GB, 12 * GB).verdict == gguf::Fit::CpuOnly);
     CHECK(gguf::estimate(m, 40 * GB, 4096, 7.5 * GB, 12 * GB).verdict == gguf::Fit::TooBig);
 
+    // A MoE model too big for the GPU: experts go to system RAM, the rest fits.
+    gguf::Info moe = m;
+    moe.experts = 128;
+    moe.tensors = true;
+    moe.layerBytes = 16.5 * GB;
+    moe.expertBytes = 15.5 * GB;
+    moe.outputBytes = 0.3 * GB;
+    moe.inputBytes = 0.3 * GB;
+    gguf::Fit fm = gguf::estimate(moe, 17.3 * GB, 8192, 7.5 * GB, 24 * GB);
+    CHECK(fm.verdict == gguf::Fit::Partial && fm.expertsOnCpu && fm.gpuBytes < 3 * GB);
+    CHECK(!gguf::estimate(moe, 17.3 * GB, 8192, 7.5 * GB, 8 * GB).expertsOnCpu);  // not enough RAM for them
+
     // The real downloaded test model, if present (calibration: 28 KB/token measured).
     gguf::Info q;
     if (gguf::readFile(L"D:\\Neo\\models\\qwen2.5-1.5b-instruct-q4_k_m.gguf", q)) {
@@ -74,7 +86,31 @@ static void testGgufAndFit() {
         gguf::Fit fq = gguf::estimate(q, 1066.0 * 1024 * 1024, 4096, 7.8 * GB, 12 * GB);
         double mib = fq.gpuBytes / (1024.0 * 1024.0);
         std::printf("  qwen2.5 1.5B @4K: predicted %.0f MiB (measured 1221)\n", mib);
-        CHECK(mib >= 1221 && mib < 1221 * 1.25);  // a little above the real use, never below
+        std::printf("  tensors: layers %.1f MiB, output %.1f, input %.1f, tied %d\n", q.layerBytes / 1048576, q.outputBytes / 1048576,
+                    q.inputBytes / 1048576, q.tiedOutput ? 1 : 0);
+        CHECK(q.tensors && q.layerBytes > 0);
+        double sum = q.layerBytes + q.outputBytes + q.inputBytes, file = 1066.0 * 1024 * 1024;
+        CHECK(sum < file && sum > file * 0.9);  // the header and padding are the rest
+    }
+    gguf::Info q5;
+    if (gguf::readFile(L"D:\\Neo\\models\\qwen2.5-0.5b-instruct-q4_k_m.gguf", q5)) {
+        std::printf("  0.5B tensors: layers %.1f MiB, output %.1f, input %.1f, tied %d, vocab %llu, embd %d, kv %.0f B/tok\n", q5.layerBytes / 1048576, q5.outputBytes / 1048576,
+                    q5.inputBytes / 1048576, q5.tiedOutput ? 1 : 0, static_cast<unsigned long long>(q5.vocab), q5.embd, gguf::kvBytesPerToken(q5));
+        CHECK(q5.tensors && !q5.tiedOutput);
+        // Measured with nvidia-smi (llama.cpp b13171): all on the GPU and partial offload.
+        double f5 = 469.0 * 1048576, f15 = 1066.0 * 1048576;
+        struct Point { const gguf::Info* m; double file; int ctx; double measured; };
+        Point points[] = {{&q, f15, 4096, 1221}, {&q5, f5, 4096, 561}, {&q5, f5, 16384, 717}, {&q, f15, 16384, 1569}};
+        for (const Point& p : points) {
+            double mib = gguf::estimate(*p.m, p.file, p.ctx, 7.8 * GB, 12 * GB).gpuBytes / 1048576.0;
+            std::printf("  predicted %.0f MiB, measured %.0f\n", mib, p.measured);
+            CHECK(mib >= p.measured && mib < p.measured * 1.05);
+        }
+        // Just enough VRAM for 14 layers of the 1.5B (measured 759 MiB).
+        gguf::Fit part = gguf::estimate(q, f15, 4096, (759 + 256 + 20) * 1048576.0, 12 * GB);
+        std::printf("  partial: %d layers, predicted %.0f MiB (14 layers measured 759)\n", part.gpuLayers, part.gpuBytes / 1048576);
+        CHECK(part.verdict == gguf::Fit::Partial && part.gpuLayers == 14);
+        CHECK(part.gpuBytes / 1048576 >= 759 && part.gpuBytes / 1048576 < 759 * 1.05);
     }
 
     CHECK(gguf::quantOf("Llama-3.1-8B-Instruct-Q4_K_M.gguf") == "Q4_K_M");
@@ -89,6 +125,22 @@ static void testGgufAndFit() {
     auto objs = hf::splitJsonArray("[{\"id\":\"a/b\",\"x\":{\"y\":1}},{\"id\":\"c/d \\\"}\"}]");
     CHECK(objs.size() == 2);
     CHECK(hf::urlEncode("qwen 2.5/x", true) == "qwen%202.5/x");
+}
+
+static void testTokenStore() {
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring file = std::wstring(tmp) + L"brute_llm_token_test.bin";
+    const std::string fake = "hf_testOnlyNotARealToken123";
+    CHECK(hf::saveToken(file, fake) && hf::loadToken(file) == fake);
+    std::string raw;
+    if (FILE* f = _wfopen(file.c_str(), L"rb")) {
+        char buf[4096];
+        raw.assign(buf, std::fread(buf, 1, sizeof buf, f));
+        std::fclose(f);
+    }
+    CHECK(!raw.empty() && raw.find("hf_test") == std::string::npos);  // not stored in plain text
+    CHECK(hf::saveToken(file, "") && hf::loadToken(file).empty());     // "" removes it
 }
 
 static void testRuntimePick() {
@@ -240,6 +292,7 @@ int main() {
     testGgufAndFit();
     testChats();
     testRuntimePick();
+    testTokenStore();
     if (const char* dl = std::getenv("BRUTE_LLM_DL"); dl && *dl) testDownload(dl);
     if (const char* net = std::getenv("BRUTE_LLM_NET"); net && std::strcmp(net, "1") == 0) testNetwork();
     using namespace llm;

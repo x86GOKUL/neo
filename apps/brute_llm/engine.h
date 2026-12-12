@@ -18,6 +18,7 @@ struct ServerConfig {
     int gpuLayers = 99;      // layers offloaded to the GPU (99 = all)
     int context = 4096;      // context length in tokens
     int port = 0;            // 0 = any free port (other apps don't need to find it)
+    bool expertsOnCpu = false; // MoE models: expert weights stay in system RAM (--cpu-moe)
 };
 
 enum class State { Stopped, Starting, Ready, Failed };

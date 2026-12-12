@@ -147,7 +147,7 @@ if(NEO_BUILD_EXAMPLES AND NEO_BUILD_IMGUI AND WIN32)
         ${NEO_IMGUI_DIR}/backends/imgui_impl_win32.cpp
         ${NEO_IMGUI_DIR}/backends/imgui_impl_dx11.cpp)
     target_include_directories(brute_llm PRIVATE ${NEO_IMGUI_DIR}/backends apps/common)
-    target_link_libraries(brute_llm PRIVATE neo_imgui d3d11 d3dcompiler dwmapi winhttp ${BRUTE_SYS_LIBS})
+    target_link_libraries(brute_llm PRIVATE neo_imgui d3d11 d3dcompiler dwmapi winhttp crypt32 ${BRUTE_SYS_LIBS})
     if(MSVC)
         target_link_options(brute_llm PRIVATE /ENTRY:mainCRTStartup)
     elseif(MINGW)
@@ -157,7 +157,7 @@ if(NEO_BUILD_EXAMPLES AND NEO_BUILD_IMGUI AND WIN32)
         add_executable(brute_llm_tests apps/brute_llm/llm_test.cpp apps/brute_llm/engine.cpp
             apps/brute_llm/gguf.cpp apps/brute_llm/hf.cpp apps/brute_llm/chats.cpp
             apps/brute_llm/runtime.cpp)
-        target_link_libraries(brute_llm_tests PRIVATE winhttp ws2_32)
+        target_link_libraries(brute_llm_tests PRIVATE winhttp ws2_32 crypt32)
         if(MINGW)
             target_link_options(brute_llm_tests PRIVATE -static)
         endif()
