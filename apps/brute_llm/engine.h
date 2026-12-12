@@ -19,6 +19,7 @@ struct ServerConfig {
     int context = 4096;      // context length in tokens
     int port = 0;            // 0 = any free port (other apps don't need to find it)
     bool expertsOnCpu = false; // MoE models: expert weights stay in system RAM (--cpu-moe)
+    bool safeVulkan = false;   // Vulkan builds: skip cooperative-matrix shaders, which crash some AMD/Intel drivers
 };
 
 enum class State { Stopped, Starting, Ready, Failed };

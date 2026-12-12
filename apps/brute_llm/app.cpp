@@ -64,6 +64,7 @@ struct AppState {
     int selected = -1;
     int gpuLayers = 99;
     bool expertsOnCpu = false;  // MoE models: keep the experts in system RAM
+    bool safeVulkan = false;    // set after a Vulkan load crashed in the GPU driver (saved)
     int context = 1;  // index into kContexts
     std::string loadedName;
 
@@ -313,6 +314,7 @@ void loadModel() {
     const ModelFile& m = g->models[static_cast<size_t>(g->selected)];
     g->loadedName = m.name;
     cfg.expertsOnCpu = g->expertsOnCpu && m.info.experts > 0;
+    cfg.safeVulkan = g->safeVulkan;
     g->predicted = m.info.ok && cfg.gpuLayers > 0
                        ? gguf::gpuBytesFor(m.info, m.bytes, cfg.context, cfg.gpuLayers, cfg.expertsOnCpu) : 0;
     g->measured = 0;
@@ -350,6 +352,7 @@ void loadModelB() {
         else if (f.verdict == gguf::Fit::CpuOnly || f.verdict == gguf::Fit::TooBig) cfg.gpuLayers = 0;
         cfg.expertsOnCpu = f.expertsOnCpu;
     }
+    cfg.safeVulkan = g->safeVulkan;
     g->layersB = cfg.gpuLayers;
     g->loadedB = m.name;
     g->warmB = false;
@@ -444,7 +447,7 @@ void restoreDownload(const std::string& s) {
 // Settings: settings.json next to chats\ and models\, written whenever one changes.
 std::string settingsJson() {
     auto name = [](int i) { return i >= 0 && i < static_cast<int>(g->models.size()) ? g->models[static_cast<size_t>(i)].name : std::string(); };
-    return "{\"dark\":" + std::to_string(g->dark ? 1 : 0) + ",\"gpuLayers\":" + std::to_string(g->gpuLayers) + ",\"cpuMoe\":" + std::to_string(g->expertsOnCpu ? 1 : 0) +
+    return "{\"dark\":" + std::to_string(g->dark ? 1 : 0) + ",\"gpuLayers\":" + std::to_string(g->gpuLayers) + ",\"cpuMoe\":" + std::to_string(g->expertsOnCpu ? 1 : 0) + ",\"safeVulkan\":" + std::to_string(g->safeVulkan ? 1 : 0) +
            ",\"context\":" + std::to_string(kContexts[g->context]) + ",\"apiFixed\":" + std::to_string(g->apiFixed ? 1 : 0) +
            ",\"temperature\":" + std::to_string(g->temperature) + ",\"system\":\"" + llm::jsonEscape(g->systemPrompt) +
            dlJson() + "\",\"model\":\"" + llm::jsonEscape(name(g->selected)) + "\",\"modelB\":\"" + llm::jsonEscape(name(g->selB)) + "\"}\n";
@@ -461,6 +464,7 @@ void loadSettings() {
     if (llm::jsonNumber(s, "dark", v)) g->dark = v != 0;
     if (llm::jsonNumber(s, "gpuLayers", v)) g->gpuLayers = std::clamp(static_cast<int>(v), 0, 99);
     if (llm::jsonNumber(s, "cpuMoe", v)) g->expertsOnCpu = v != 0;
+    if (llm::jsonNumber(s, "safeVulkan", v)) g->safeVulkan = v != 0;
     if (llm::jsonNumber(s, "context", v))
         for (int i = 0; i < kNumContexts; ++i)
             if (kContexts[i] == static_cast<int>(v)) g->context = i;
@@ -899,6 +903,8 @@ void modelCard(float width, float height) {
         if (g->measured > 0)
             ImGui::TextDisabled("VRAM  predicted %s, measured %s", gb(g->predicted).c_str(), gb(g->measured).c_str());
     }
+    if (g->safeVulkan && st == llm::State::Ready)
+        ImGui::TextDisabled("GPU driver workaround on (a newer driver may be faster)");
     else if (st == llm::State::Failed) {
         ImGui::PushStyleColor(ImGuiCol_Text, ui::ToImVec4(t.danger.darken(g->dark ? 0.0f : 0.3f)));
         ImGui::TextWrapped("%s", g->engine.error().c_str());
@@ -1831,6 +1837,14 @@ void AppTick() {
     bool onGpu = ((st == llm::State::Ready || st == llm::State::Starting) && g->gpuLayers > 0) ||
                  ((stB == llm::State::Ready || stB == llm::State::Starting) && g->layersB > 0);
     if (st == llm::State::Ready && g->lastState != llm::State::Ready) g->readyTime = now;
+    // A Vulkan build that dies while loading is usually the GPU driver choking on
+    // cooperative-matrix shaders (seen on AMD): retry once without them, and keep that.
+    bool vulkan = !g->serverExe.empty() && exists(g->serverExe.substr(0, g->serverExe.find_last_of(L'\\')) + L"\\ggml-vulkan.dll");
+    if (st == llm::State::Failed && g->lastState == llm::State::Starting && vulkan && !g->safeVulkan) {
+        g->safeVulkan = true;
+        loadModel();
+        st = g->engine.state();
+    }
     g->lastState = st;
     if (g->readyTime > 0 && now - g->readyTime > 1.5) {  // measure once things settle
         g->readyTime = -1;

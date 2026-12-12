@@ -115,9 +115,13 @@ Milestone 4, polish:
   for full and partial offload (they were 15% high). MoE models can keep their experts in
   system RAM (`--cpu-moe`), and AUTO picks that when it's what fits.
 
-Not done yet: emoji are drawn in one color (color emoji need FreeType); the Vulkan and CPU
-runtime builds and the update swap have unit tests but haven't run on real hardware here;
-the fit overhead was measured on one NVIDIA GPU with Qwen2.5 models.
+- **AMD/Intel (Vulkan):** tested on a Radeon 780M (104 tok/s with Qwen2.5 0.5B). Its driver
+  crashed on llama.cpp's cooperative-matrix shaders, so when a Vulkan load dies, the app
+  retries once without them (`GGML_VK_DISABLE_COOPMAT`) and remembers that.
+
+Not done yet: emoji are drawn in one color (color emoji need FreeType); Intel GPUs and the
+update swap haven't run on real hardware here; the fit overhead was measured on one NVIDIA
+GPU with Qwen2.5 models.
 
 Setup: run the app and press DOWNLOAD RUNTIME, or unpack llama.cpp's Windows build (`llama-<build>-bin-win-cuda-<ver>-x64.zip` plus the
 matching `cudart-...zip`) into `runtime\`, and put `.gguf` models in `models\`, both next to

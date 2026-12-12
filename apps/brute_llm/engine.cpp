@@ -464,6 +464,9 @@ bool Engine::start(const ServerConfig& cfg) {
     std::wstring cmd = quoteArg(cfg.serverExe) + L" -m " + quoteArg(cfg.model) + L" -ngl " + std::to_wstring(cfg.gpuLayers) +
                        L" -c " + std::to_wstring(cfg.context) + L" --host 127.0.0.1 --port " + std::to_wstring(m.port) +
                        (cfg.expertsOnCpu ? L" --cpu-moe" : L"");
+    // The server inherits this process's environment (CUDA builds ignore these).
+    for (const wchar_t* var : {L"GGML_VK_DISABLE_COOPMAT", L"GGML_VK_DISABLE_COOPMAT2"})
+        ::SetEnvironmentVariableW(var, cfg.safeVulkan ? L"1" : nullptr);
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE log = ::CreateFileW(cfg.logFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
