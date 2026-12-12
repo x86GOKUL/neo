@@ -389,6 +389,18 @@ static void testText() {
     MonoPainter p;
     neo::Theme t = neo::Theme::light();
     t.fontSize = 20;  // characters are 10 px wide
+    {  // Line spacing and code size are adjustable.
+        const char* two = "one\ntwo\nthree";
+        neo::TextStyle tight, loose;
+        tight.lineSpacing = 1.0f;
+        loose.lineSpacing = 2.0f;
+        float h1 = neo::layoutMarkdown(p, t, two, 1000, tight).height, h2 = neo::layoutMarkdown(p, t, two, 1000, loose).height;
+        CHECK(h2 > h1 * 1.8f);
+        neo::TextStyle big;
+        big.codeScale = 1.5f;
+        neo::RichText a = neo::layoutMarkdown(p, t, "`code`", 1000), b = neo::layoutMarkdown(p, t, "`code`", 1000, big);
+        CHECK(!a.runs.empty() && !b.runs.empty() && b.runs[0].size > a.runs[0].size * 1.5f);
+    }
     {  // Inline styles and the copied text.
         neo::RichText rt = neo::layoutMarkdown(p, t, "Hello **bold** *it* `code` ~~gone~~", 1000);
         CHECK(rt.plain == "Hello bold it code gone");

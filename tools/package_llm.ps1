@@ -23,6 +23,10 @@ $stage = Join-Path $dist $name
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force (Join-Path $stage 'models') | Out-Null
 Copy-Item (Join-Path $build 'brute_llm.exe') $stage
+# Licenses: ours (Apache-2.0) and Dear ImGui's MIT notice, which binaries must carry.
+Copy-Item (Join-Path $Root 'LICENSE') (Join-Path $stage 'LICENSE.txt')
+Copy-Item (Join-Path $Root 'NOTICE') (Join-Path $stage 'NOTICE.txt')
+Copy-Item (Join-Path $Root 'third_party\imgui\LICENSE.txt') (Join-Path $stage 'LICENSE-imgui.txt')
 Set-Content (Join-Path $stage 'models\PUT-GGUF-MODELS-HERE.txt') -Encoding ascii -Value @'
 Put .gguf model files here, or download them in the app's FIND MODELS tab.
 '@

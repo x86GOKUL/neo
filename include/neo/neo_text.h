@@ -56,6 +56,8 @@ struct TextStyle {
     float size = 0;           // 0 = theme.fontSize
     bool markdown = true;     // false: plain text (still wrapped and selectable)
     Color color{0, 0, 0, 0};  // transparent = theme.text
+    float lineSpacing = 1.45f; // line height, in multiples of the size
+    float codeScale = 0.92f;   // code size relative to the text size
 };
 
 RichText layoutMarkdown(Painter& p, const Theme& t, const std::string& text, float width,

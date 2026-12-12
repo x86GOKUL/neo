@@ -112,6 +112,7 @@ struct Layout {
     RichText& rt;
     float base;  // body text size
     Color ink;
+    float spacing = 1.45f, codeScale = 0.92f;
 
     float x0 = 0, right = 0, y = 0, cx = 0, lineH = 0;
     bool lineEmpty = true, wrapped = false;
@@ -130,7 +131,7 @@ struct Layout {
 
     void startLine(float size) {
         cx = x0;
-        lineH = std::round(size * 1.45f);
+        lineH = std::round(size * spacing);
         lineEmpty = true;
         wrapped = false;
         lastCodeBox = -1;
@@ -144,7 +145,7 @@ struct Layout {
     }
 
     void place(const std::string& s, FontRole role, float size, Color c, unsigned style, int link, float w) {
-        float textSize = (style & kCode) ? std::round(size * 0.92f) : size;
+        float textSize = (style & kCode) ? std::round(size * codeScale) : size;
         if (style & kCode) {  // background behind inline code, merged along the line
             Rect bg{cx - 2, y + 2, w + 4, lineH - 4};
             if (lastCodeBox >= 0 && std::fabs(rt.boxes[lastCodeBox].r.right() - 2 - cx) < 0.5f)
@@ -196,7 +197,7 @@ struct Layout {
         startLine(size);
         for (const Span& sp : spans) {
             FontRole role = roleFor(sp.style, plainRole);
-            float msize = (sp.style & kCode) ? std::round(size * 0.92f) : size;
+            float msize = (sp.style & kCode) ? std::round(size * codeScale) : size;
             Color col = sp.link >= 0 ? t.secondary.darken(0.25f) : c;
             const std::string& s = sp.text;
             size_t i = 0;
@@ -346,6 +347,8 @@ RichText layoutMarkdown(Painter& p, const Theme& t, const std::string& text, flo
     float size = style.size > 0 ? style.size : t.fontSize;
     Color ink = style.color.a ? style.color : t.text;
     Layout L{p, t, rt, size, ink};
+    L.spacing = std::clamp(style.lineSpacing, 1.0f, 3.0f);
+    L.codeScale = std::clamp(style.codeScale, 0.5f, 2.0f);
     float gap = std::round(size * 0.55f);
     float pad = std::round(size * 0.6f);
 
@@ -409,7 +412,7 @@ RichText layoutMarkdown(Painter& p, const Theme& t, const std::string& text, flo
                 float ls = std::round(size * 0.8f);
                 L.x0 = pad;
                 L.right = width - pad;
-                L.y = top + std::round((headH - ls * 1.45f) * 0.5f);
+                L.y = top + std::round((headH - ls * L.spacing) * 0.5f);
                 L.flow({{lang, 0, -1}}, ls, FontRole::TextBold, t.textMuted);
                 rt.plain += '\n';
             }

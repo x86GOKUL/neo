@@ -55,6 +55,15 @@ struct ModelFile {
 
 using ChatLine = chats::Turn;
 
+// Fonts and text sizes, set in the FONTS dialog (saved). Families by name.
+struct FontPrefs {
+    std::string ui = "Segoe UI", uiStyle = "Bold";        // buttons, labels
+    std::string head = "Segoe UI", headStyle = "Black";   // card titles, big numbers
+    std::string text = "Segoe UI";                        // chat text (bold/italic from the same family)
+    std::string mono = "Consolas";                        // code
+    float uiSize = 16, textSize = 16, codeScale = 0.92f, lineSpacing = 1.45f;
+};
+
 struct AppState {
     float dpi = 1.0f;
     bool dark = false;
@@ -79,6 +88,11 @@ struct AppState {
     char systemPrompt[4096] = "";  // sent first in every chat (empty = none)
     float temperature = 0.7f;
     bool openChatSettings = false;
+    int confirmDelete = -1, deleteTarget = -1;  // model waiting for the DELETE confirmation
+    FontPrefs fonts;
+    std::vector<ui::FontFamily> families;  // installed fonts
+    bool fontsDirty = false, openFonts = false;
+    char fontFilter[64] = "";
     int copiedMsg = -1;  // reply whose COPY was just pressed
     double copiedTime = 0;
     char tokenInput[512] = "";  // typed by the user in the TOKEN dialog, cleared after saving
@@ -164,9 +178,9 @@ bool exists(const std::wstring& p) { return ::GetFileAttributesW(p.c_str()) != I
 
 neo::Theme makeTheme(bool dark, float scale) {
     neo::Theme t = dark ? neo::Theme::dark() : neo::Theme::light();
-    t.fontSize = 16;
+    t.fontSize = g ? g->fonts.uiSize : 16;
     t.headingSize = 32;
-    t.controlHeight = 36;
+    t.controlHeight = std::max(36.0f, std::round(t.fontSize * 2.25f));
     t.checkSize = 24;
     t.paddingX = 14;
     t.paddingY = 8;
@@ -179,6 +193,7 @@ neo::Theme makeTheme(bool dark, float scale) {
 
 void applyTheme() {
     ui::SetTheme(makeTheme(g->dark, g->dpi));
+    ImGui::GetStyle().FontSizeBase = g->fonts.uiSize;
     ImGuiStyle& style = ImGui::GetStyle();
     style.ScrollbarSize = S(14);
     style.GrabMinSize = S(28);
@@ -235,11 +250,30 @@ void scanModels() {
             m.path = dir + fd.cFileName;
             m.name = toUtf8(fd.cFileName);
             m.bytes = static_cast<double>((static_cast<unsigned long long>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow);
-            gguf::readFile(m.path, m.info);
+            int part = 0, parts = 0;
+            std::string base;
+            if (!hf::splitPart(m.name, part, parts, base) || part == 1) gguf::readFile(m.path, m.info);  // later parts are folded in below
             g->models.push_back(std::move(m));
         } while (::FindNextFileW(h, &fd));
         ::FindClose(h);
     }
+    // A split model is one entry: its first part (what llama-server loads), with
+    // the size of all parts. Later parts are folded into it.
+    for (size_t i = 0; i < g->models.size(); ++i) {
+        int part = 0, parts = 0;
+        std::string base;
+        if (!hf::splitPart(g->models[i].name, part, parts, base) || part != 1) continue;
+        for (size_t k = 0; k < g->models.size(); ++k) {
+            int p2 = 0, n2 = 0;
+            std::string b2;
+            if (k != i && hf::splitPart(g->models[k].name, p2, n2, b2) && b2 == base && p2 > 1) g->models[i].bytes += g->models[k].bytes;
+        }
+    }
+    g->models.erase(std::remove_if(g->models.begin(), g->models.end(), [](const ModelFile& m) {
+        int part = 0, parts = 0;
+        std::string base;
+        return hf::splitPart(m.name, part, parts, base) && part > 1;
+    }), g->models.end());
     std::sort(g->models.begin(), g->models.end(), [](const ModelFile& a, const ModelFile& b) { return a.name < b.name; });
     for (size_t i = 0; i < g->models.size(); ++i)
         if (g->models[i].path == keep || (keep.empty() && g->selected < 0)) g->selected = static_cast<int>(i);
@@ -401,6 +435,51 @@ void runCompare() {
 
 std::wstring chatsDir() { return g->root + L"\\chats"; }
 
+std::string fontsJson() {
+    const FontPrefs& f = g->fonts;
+    auto str = [](const char* k, const std::string& v) { return "\",\"" + std::string(k) + "\":\"" + llm::jsonEscape(v); };
+    auto num = [](const char* k, float v) {
+        char b[64];
+        std::snprintf(b, sizeof b, "\",\"%s\":\"%.3f", k, v);  // numbers as strings keep the quoting simple here
+        return std::string(b);
+    };
+    return str("fontUi", f.ui) + str("fontUiStyle", f.uiStyle) + str("fontHead", f.head) + str("fontHeadStyle", f.headStyle) +
+           str("fontText", f.text) + str("fontMono", f.mono) + num("uiSize", f.uiSize) + num("textSize", f.textSize) +
+           num("codeScale", f.codeScale) + num("lineSpacing", f.lineSpacing);
+}
+
+// The chosen families -> font files, loaded (between frames).
+const ui::FontFamily* findFamily(const std::string& name) {
+    for (const ui::FontFamily& f : g->families)
+        if (f.name == name) return &f;
+    return nullptr;
+}
+
+void applyFonts() {
+    const FontPrefs& p = g->fonts;
+    auto pick = [](const std::string& family, std::vector<std::string> styles) {
+        const ui::FontFamily* f = findFamily(family);
+        return f ? f->path(styles) : std::string();
+    };
+    ui::FontFiles files;
+    files.body = pick(p.ui, {p.uiStyle});
+    files.heading = pick(p.head, {p.headStyle});
+    files.text = pick(p.text, {"Regular", "Book", "Normal"});
+    files.textBold = pick(p.text, {"Semibold", "SemiBold", "Bold"});
+    files.textItalic = pick(p.text, {"Italic", "Oblique"});
+    files.textBoldItalic = pick(p.text, {"Semibold Italic", "SemiBold Italic", "Bold Italic", "Bold Oblique", "Italic"});
+    files.mono = pick(p.mono, {"Regular"});
+    ui::LoadWindowsFonts(files);
+}
+
+neo::TextStyle chatStyle() {
+    neo::TextStyle s;
+    s.size = std::round(g->fonts.textSize * g->dpi);
+    s.lineSpacing = g->fonts.lineSpacing;
+    s.codeScale = g->fonts.codeScale;
+    return s;
+}
+
 // An unfinished download, so it can be resumed after a restart.
 std::string dlJson() {
     hf::Downloader::Progress pr = g->downloader.progress();
@@ -450,7 +529,7 @@ std::string settingsJson() {
     return "{\"dark\":" + std::to_string(g->dark ? 1 : 0) + ",\"gpuLayers\":" + std::to_string(g->gpuLayers) + ",\"cpuMoe\":" + std::to_string(g->expertsOnCpu ? 1 : 0) + ",\"safeVulkan\":" + std::to_string(g->safeVulkan ? 1 : 0) +
            ",\"context\":" + std::to_string(kContexts[g->context]) + ",\"apiFixed\":" + std::to_string(g->apiFixed ? 1 : 0) +
            ",\"temperature\":" + std::to_string(g->temperature) + ",\"system\":\"" + llm::jsonEscape(g->systemPrompt) +
-           dlJson() + "\",\"model\":\"" + llm::jsonEscape(name(g->selected)) + "\",\"modelB\":\"" + llm::jsonEscape(name(g->selB)) + "\"}\n";
+           dlJson() + fontsJson() + "\",\"model\":\"" + llm::jsonEscape(name(g->selected)) + "\",\"modelB\":\"" + llm::jsonEscape(name(g->selB)) + "\"}\n";
 }
 
 void loadSettings() {
@@ -470,6 +549,22 @@ void loadSettings() {
             if (kContexts[i] == static_cast<int>(v)) g->context = i;
     if (llm::jsonNumber(s, "apiFixed", v)) g->apiFixed = v != 0;
     restoreDownload(s);
+    FontPrefs& fp = g->fonts;
+    std::string fs;
+    if (llm::jsonString(s, "fontUi", fs) && !fs.empty()) fp.ui = fs;
+    if (llm::jsonString(s, "fontUiStyle", fs) && !fs.empty()) fp.uiStyle = fs;
+    if (llm::jsonString(s, "fontHead", fs) && !fs.empty()) fp.head = fs;
+    if (llm::jsonString(s, "fontHeadStyle", fs) && !fs.empty()) fp.headStyle = fs;
+    if (llm::jsonString(s, "fontText", fs) && !fs.empty()) fp.text = fs;
+    if (llm::jsonString(s, "fontMono", fs) && !fs.empty()) fp.mono = fs;
+    auto num = [&](const char* key, float& out, float lo, float hi) {  // stored as strings, see fontsJson
+        std::string n;
+        if (llm::jsonString(s, key, n) && !n.empty()) out = std::clamp(static_cast<float>(std::atof(n.c_str())), lo, hi);
+    };
+    num("uiSize", fp.uiSize, 12.0f, 22.0f);
+    num("textSize", fp.textSize, 12.0f, 28.0f);
+    num("codeScale", fp.codeScale, 0.6f, 1.4f);
+    num("lineSpacing", fp.lineSpacing, 1.0f, 2.2f);
     if (llm::jsonNumber(s, "temperature", v)) g->temperature = std::clamp(static_cast<float>(v), 0.0f, 2.0f);
     if (llm::jsonString(s, "system", name)) std::snprintf(g->systemPrompt, sizeof g->systemPrompt, "%s", name.c_str());
     for (size_t i = 0; i < g->models.size(); ++i) {
@@ -645,6 +740,141 @@ void drawLogo(ui::ImGuiPainter& p, float x, float y, float size) {
     for (float dx : {16.0f, 26.0f, 36.0f}) p.fillRect(grid(dx, 21, 6, 6), Color::hex(0x000000), 0.0f);  // on white: always black
 }
 
+// A searchable list of installed font families. Returns true when changed.
+bool familyCombo(const char* id, std::string& family, std::string* style) {
+    bool changed = false;
+    ImGui::SetNextItemWidth(style ? ImGui::GetContentRegionAvail().x * 0.62f : ImGui::GetContentRegionAvail().x - shadow());
+    if (ImGui::BeginCombo(id, family.c_str(), ImGuiComboFlags_HeightLarge)) {
+        bool opened = ImGui::IsWindowAppearing();
+        if (opened) {
+            g->fontFilter[0] = 0;
+            ImGui::SetKeyboardFocusHere();
+        }
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - shadow());
+        bool typed = ImGui::InputTextWithHint("##filter", "Search fonts", g->fontFilter, sizeof g->fontFilter);
+        std::string want = g->fontFilter;
+        for (char& ch : want) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        auto matches = [&](const ui::FontFamily& f) {
+            std::string low = f.name;
+            for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            return want.empty() || low.find(want) != std::string::npos;
+        };
+        int shown = 0;
+        for (const ui::FontFamily& f : g->families) shown += matches(f) ? 1 : 0;
+        float rows = std::max(1, shown) * ImGui::GetTextLineHeightWithSpacing() + ImGui::GetStyle().WindowPadding.y;
+        ImGui::BeginChild("##families", ImVec2(0, std::min(S(380), rows)));
+        if (typed) ImGui::SetScrollY(0);
+        if (shown == 0) ImGui::TextDisabled("No font matches");
+        bool picked = false;
+        for (const ui::FontFamily& f : g->families) {
+            if (!matches(f)) continue;
+            bool sel = f.name == family;
+            if (ImGui::Selectable(f.name.c_str(), sel)) {
+                family = f.name;
+                if (style) {  // keep the style if the new family has it
+                    bool has = std::find(f.styles.begin(), f.styles.end(), *style) != f.styles.end();
+                    if (!has) *style = std::find(f.styles.begin(), f.styles.end(), "Bold") != f.styles.end() ? "Bold" : f.styles.front();
+                }
+                changed = picked = true;
+            }
+            if (sel && opened) ImGui::SetScrollHereY(0.3f);
+        }
+        ImGui::EndChild();
+        if (picked) ImGui::CloseCurrentPopup();  // the list is in a child, so close the combo from here
+        ImGui::EndCombo();
+    }
+    if (style) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - shadow());
+        const ui::FontFamily* f = findFamily(family);
+        std::string sid = std::string(id) + "style";
+        if (ImGui::BeginCombo(sid.c_str(), style->c_str())) {
+            if (f)
+                for (const std::string& s : f->styles)
+                    if (ImGui::Selectable(s.c_str(), s == *style)) {
+                        *style = s;
+                        changed = true;
+                    }
+            ImGui::EndCombo();
+        }
+    }
+    return changed;
+}
+
+void fontsDialog() {
+    const neo::Theme& t = T();
+    if (g->openFonts) {
+        ImGui::OpenPopup("FONTS");
+        g->openFonts = false;
+    }
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowSize(ImVec2(std::min(S(1180), vp->WorkSize.x - S(40)), std::min(S(760), vp->WorkSize.y - S(40))));
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("FONTS", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) return;
+    FontPrefs& f = g->fonts;
+    float avail = ImGui::GetContentRegionAvail().x, leftW = std::round(avail * 0.44f);
+    float bottom = t.controlHeight + T().hoverLift + shadow() + t.spacing;
+    ImGui::BeginChild("##fontctl", ImVec2(leftW, -bottom));
+    auto section = [&](const char* name) {
+        ImGui::Dummy(ImVec2(0, S(6)));
+        ImGui::TextDisabled("%s", name);
+    };
+    auto slider = [&](const char* id, float* v, float lo, float hi, const char* fmt) {
+        char label[64];
+        std::snprintf(label, sizeof label, fmt, *v);
+        ImGui::TextUnformatted(label);
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - shadow());
+        return ui::SliderFloat(id, v, lo, hi, "");
+    };
+    section("INTERFACE  (buttons, labels, lists)");
+    if (familyCombo("##ui", f.ui, &f.uiStyle)) g->fontsDirty = true;
+    if (slider("##uisize", &f.uiSize, 12, 22, "Size  %.0f")) {
+        f.uiSize = std::round(f.uiSize);
+        applyTheme();
+    }
+    section("HEADINGS  (card titles, big numbers)");
+    if (familyCombo("##head", f.head, &f.headStyle)) g->fontsDirty = true;
+    section("CHAT TEXT  (bold and italic come from the same family)");
+    if (familyCombo("##text", f.text, nullptr)) g->fontsDirty = true;
+    if (slider("##textsize", &f.textSize, 12, 28, "Size  %.0f")) f.textSize = std::round(f.textSize);
+    slider("##spacing", &f.lineSpacing, 1.0f, 2.2f, "Line spacing  %.2f");
+    section("CODE");
+    if (familyCombo("##mono", f.mono, nullptr)) g->fontsDirty = true;
+    float pct = f.codeScale * 100;
+    if (slider("##code", &pct, 60, 140, "Size  %.0f%% of chat text")) f.codeScale = std::round(pct) / 100;
+    ImGui::Dummy(ImVec2(0, S(6)));
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("%d installed font families. Emoji, symbols and Chinese, Japanese and Korean text always fall back to Windows fonts.",
+                        static_cast<int>(g->families.size()));
+    ImGui::PopTextWrapPos();
+    ImGui::EndChild();
+    ImGui::SameLine(0, S(18));
+    ImGui::BeginChild("##fontpreview", ImVec2(0, -bottom), ImGuiChildFlags_Borders);
+    ImGui::TextDisabled("PREVIEW");
+    static const std::string sample =
+        "## A heading\n"
+        "Text with **bold**, *italic*, ***both*** and `inline code`. A [link](https://example.com) too.\n\n"
+        "1. First point\n2. Second point, long enough that it wraps onto another line so you can judge the spacing\n\n"
+        "> A quoted line\n\n"
+        "```cpp\nint main() {\n    return 0;  // code\n}\n```\n"
+        "| Size | Fits |\n|---|---|\n| 7B | yes |\n\n"
+        "Emoji and other scripts: 😀 ✓ 你好 こんにちは 안녕하세요";
+    ui::Markdown("##fontsample", sample, ImGui::GetContentRegionAvail().x - S(8), chatStyle());
+    ImGui::EndChild();
+    float bw = (avail - 2 * t.spacing - 3 * (T().hoverLift + shadow())) / 3;
+    if (ui::Button("RESET TO DEFAULT", t.surface, ImVec2(bw, 0))) {
+        g->fonts = FontPrefs();
+        g->fontsDirty = true;
+        applyTheme();
+    }
+    ImGui::SameLine();
+    ImGui::Dummy(ImVec2(bw, 0));
+    ImGui::SameLine();
+    if (ui::Button("DONE##fonts", t.primary, ImVec2(bw, 0)) || (ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsAnyItemActive()))
+        ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
 void header(float width) {
     const neo::Theme& t = T();
     ui::BeginCard(nullptr, width);
@@ -668,8 +898,13 @@ void header(float width) {
         ImGui::SameLine();
         ui::Badge(g->gpu.name.c_str(), kBlue);
     }
-    float toggleW = S(104), tabW = S(170), lift = T().hoverLift + shadow();
-    ImGui::SameLine(cardContentW(width) - toggleW - 3 * (tabW + lift + t.spacing) - S(16) + T().paddingX);
+    // Widths follow the text, so bigger interface sizes still fit.
+    ui::ImGuiPainter hp;
+    float toggleW = neo::toggleSize(hp, t, "DARK").x + S(12);
+    float tabW = std::max(S(170), ImGui::CalcTextSize("FIND MODELS").x + 2 * t.paddingX + S(16));
+    float fontsW = std::max(S(96), ImGui::CalcTextSize("FONTS").x + 2 * t.paddingX + S(16));
+    float lift = T().hoverLift + shadow();
+    ImGui::SameLine(cardContentW(width) - toggleW - 3 * (tabW + lift + t.spacing) - (fontsW + lift + t.spacing) - S(16) + T().paddingX);
     if (ui::Button("CHAT##tab", g->view == 0 ? t.primary : t.surface, ImVec2(tabW, 0)) && g->view != 0) {
         g->view = 0;
         g->focusInput = true;
@@ -681,8 +916,11 @@ void header(float width) {
         g->view = 1;
         g->focusInput = true;
     }
+    ImGui::SameLine();
+    if (ui::Button("FONTS", g->openFonts ? t.primary : t.surface, ImVec2(fontsW, 0))) g->openFonts = true;
     ImGui::SameLine(0, S(16) + t.spacing);
     if (ui::Toggle("DARK", &g->dark, kBlue)) applyTheme();
+    fontsDialog();
     ui::EndCard();
 }
 
@@ -845,6 +1083,89 @@ void runtimeUpdate(float cw) {
     ImGui::Dummy(ImVec2(0, S(4)));
 }
 
+// A model can be deleted unless one of the engines has it loaded.
+bool canDelete(int i) {
+    if (i < 0 || i >= static_cast<int>(g->models.size())) return false;
+    auto busy = [](llm::State s) { return s == llm::State::Ready || s == llm::State::Starting; };
+    const std::string& n = g->models[static_cast<size_t>(i)].name;
+    if (busy(g->engine.state()) && g->loadedName == n) return false;
+    if (busy(g->engineB.state()) && g->loadedB == n) return false;
+    return true;
+}
+
+// The files of a model: one, or every part of a split model ("-00001-of-00003").
+std::vector<std::wstring> modelFiles(const ModelFile& m) {
+    std::string base;
+    int part = 0, parts = 0;
+    if (!hf::splitPart(m.name, part, parts, base)) return {m.path};
+    // Swap the part number in the name, keeping its width: "x-00002-of-00003.gguf".
+    size_t of = m.name.rfind("-of-"), dash = m.name.rfind('-', of - 1);
+    int width = static_cast<int>(of - dash - 1);
+    std::vector<std::wstring> out;
+    std::wstring dir = m.path.substr(0, m.path.find_last_of(L'\\') + 1);
+    for (int k = 1; k <= parts; ++k) {
+        char num[16];
+        std::snprintf(num, sizeof num, "%0*d", width, k);
+        std::wstring f = dir + widen(m.name.substr(0, dash + 1) + num + m.name.substr(of));
+        if (exists(f)) out.push_back(f);
+    }
+    return out.empty() ? std::vector<std::wstring>{m.path} : out;
+}
+
+// Moves a model to the Recycle Bin. Windows asks first if a file is too big
+// for the bin and would be deleted for good (FOF_WANTNUKEWARNING).
+void deleteModel(int i) {
+    if (!canDelete(i)) return;
+    std::wstring keepB = g->selB >= 0 && g->selB < static_cast<int>(g->models.size()) ? g->models[static_cast<size_t>(g->selB)].path : L"";
+    std::wstring from;
+    for (const std::wstring& f : modelFiles(g->models[static_cast<size_t>(i)])) from += f + L'\0';
+    from += L'\0';
+    SHFILEOPSTRUCTW op{};
+    op.hwnd = ::GetActiveWindow();
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING;
+    ::SHFileOperationW(&op);
+    if (g->selected == i) g->selected = -1;
+    scanModels();
+    g->selB = -1;
+    for (size_t k = 0; k < g->models.size(); ++k)
+        if (g->models[k].path == keepB) g->selB = static_cast<int>(k);
+}
+
+void deleteDialog() {
+    const neo::Theme& t = T();
+    if (g->confirmDelete >= 0) {
+        ImGui::OpenPopup("DELETE MODEL");
+        g->deleteTarget = g->confirmDelete;
+        g->confirmDelete = -1;
+    }
+    ImGui::SetNextWindowSize(ImVec2(S(560), 0));
+    if (!ImGui::BeginPopupModal("DELETE MODEL", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) return;
+    int i = g->deleteTarget;
+    bool valid = i >= 0 && i < static_cast<int>(g->models.size());
+    float inner = ImGui::GetContentRegionAvail().x;
+    if (valid) {
+        const ModelFile& m = g->models[static_cast<size_t>(i)];
+        size_t n = modelFiles(m).size();
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted(m.name.c_str());
+        ImGui::TextDisabled("%s%s will go to the Recycle Bin, so you can restore it from there.",
+                            sys::formatBytes(m.bytes).c_str(), n > 1 ? (", all " + std::to_string(n) + " parts,").c_str() : "");
+        ImGui::PopTextWrapPos();
+    }
+    float bw = (inner - t.spacing - T().hoverLift - shadow()) / 2;
+    ui::BeginDisabled(!valid);
+    if (ui::Button("DELETE##confirm", t.danger, ImVec2(bw, 0))) {
+        deleteModel(i);
+        ImGui::CloseCurrentPopup();
+    }
+    ui::EndDisabled();
+    ImGui::SameLine();
+    if (ui::Button("CANCEL##del", t.surface, ImVec2(bw, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
 void modelCard(float width, float height) {
     const neo::Theme& t = T();
     ui::BeginCard("MODEL", width, kOrange);
@@ -930,11 +1251,17 @@ void modelCard(float width, float height) {
     ImGui::PopTextWrapPos();
 
     ImGui::Dummy(ImVec2(0, S(4)));
-    ImGui::TextDisabled("MODELS  (%d in models\\)", static_cast<int>(g->models.size()));
-    ImGui::SameLine(cw - S(96));
-    ui::BeginDisabled(loaded);
-    if (ui::Button("RESCAN", ImVec2(S(88), 0))) scanModels();
+    ImGui::TextDisabled("MODELS  (%d)", static_cast<int>(g->models.size()));
+    float mbw = S(88);
+    ImGui::SameLine(cw - 2 * mbw - t.spacing - S(8));
+    ui::BeginDisabled(!canDelete(g->selected));
+    if (ui::Button("DELETE##model", t.danger, ImVec2(mbw, 0))) g->confirmDelete = g->selected;
     ui::EndDisabled();
+    ImGui::SameLine();
+    ui::BeginDisabled(loaded);
+    if (ui::Button("RESCAN", ImVec2(mbw, 0))) scanModels();
+    ui::EndDisabled();
+    deleteDialog();
     float listH = std::max(S(80), at.y + height - ImGui::GetCursorScreenPos().y - shadow());
     ImGui::BeginChild("##models", ImVec2(cw - shadow(), listH), ImGuiChildFlags_Borders);
     for (size_t i = 0; i < g->models.size(); ++i) {
@@ -944,6 +1271,16 @@ void modelCard(float width, float height) {
         ui::BeginDisabled(loaded);
         if (ImGui::Selectable(label, g->selected == static_cast<int>(i), 0, ImVec2(0, S(44)))) g->selected = static_cast<int>(i);
         ui::EndDisabled();
+        if (ImGui::BeginPopupContextItem()) {  // right-click: show the file, or delete it
+            if (ImGui::Selectable("SHOW IN FOLDER")) {
+                std::wstring args = L"/select,\"" + m.path + L"\"";
+                ::ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+            }
+            ImGui::BeginDisabled(!canDelete(static_cast<int>(i)));
+            if (ImGui::Selectable("DELETE...")) g->confirmDelete = static_cast<int>(i);
+            ImGui::EndDisabled();
+            ImGui::EndPopup();
+        }
         // Name and details, clipped so they never run under the fit badge.
         ui::ImGuiPainter p;
         ImVec2 mx = ImGui::GetItemRectMax(), mn = ImGui::GetItemRectMin();
@@ -1174,7 +1511,7 @@ void chatCard(float width, float height) {
         if (c.msg.content.empty() && streaming && i + 1 == g->chat.size()) {
             ImGui::TextDisabled("thinking...");
         } else {
-            neo::TextStyle ts;
+            neo::TextStyle ts = chatStyle();
             ts.markdown = !user;  // your own messages are shown as typed
             std::string link = ui::Markdown("##text", c.msg.content, rw - S(40), ts);
             if (!link.empty()) openLink(link);
@@ -1250,7 +1587,7 @@ void compareColumn(const char* id, const char* tag, Color color, const std::stri
     else ImGui::TextDisabled("%s", idleText);
     float boxH = top + h - ImGui::GetCursorScreenPos().y;
     ImGui::BeginChild(id, ImVec2(w, boxH), ImGuiChildFlags_Borders);
-    std::string link = ui::Markdown("##text", s.text, ImGui::GetContentRegionAvail().x);
+    std::string link = ui::Markdown("##text", s.text, ImGui::GetContentRegionAvail().x, chatStyle());
     if (!link.empty()) openLink(link);
     if (!gs.done && gs.tokens > 0 && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - S(40)) ImGui::SetScrollHereY(1.0f);
     ImGui::EndChild();
@@ -1398,12 +1735,20 @@ void openRepo(int i) {
             d.error = "No GGUF model files in this repo";
             return d;
         }
-        // The architecture is the same for every quantization, so one header (the
-        // smallest file's first few MB) is enough to judge them all.
+        // The architecture is the same for every quantization, so one header is
+        // enough to judge them all (each file is then scaled to its own size). Take
+        // a typical file: the smallest one at least 40% of the median size, so a
+        // small stray file (an add-on the filter missed) can't speak for the model.
+        std::vector<double> sizes;
+        for (const hf::ModelFile& f : d.files) sizes.push_back(f.size);
+        std::sort(sizes.begin(), sizes.end());
+        double median = sizes[sizes.size() / 2];
+        size_t pick = 0;
+        while (pick + 1 < d.files.size() && d.files[pick].size < 0.4 * median) ++pick;
         std::vector<std::uint8_t> head;
         std::string e;
         for (std::size_t bytes = 4u << 20; bytes <= (64u << 20); bytes *= 4) {
-            if (!hf::fetchHead(id, d.files[0].path, bytes, head, e)) {
+            if (!hf::fetchHead(id, d.files[pick].path, bytes, head, e)) {
                 d.error = e;
                 break;
             }
@@ -1823,13 +2168,14 @@ void AppInit(float dpiScale, int argc, char** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     (void)io;
-    ui::LoadWindowsFonts();  // UI, reading and code fonts, with emoji and CJK fallbacks
     ImGuiStyle& style = ImGui::GetStyle();
-    style.FontSizeBase = 16.0f;
     style.FontScaleDpi = dpiScale;
     findRuntime();
     scanModels();
     loadSettings();
+    g->families = ui::ListWindowsFonts();
+    applyFonts();  // UI, reading and code fonts, with emoji and CJK fallbacks
+    style.FontSizeBase = g->fonts.uiSize;
     hf::setToken(hf::loadToken(g->root + L"\\hf_token.bin"));
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--dark") == 0) g->dark = true;
@@ -1910,7 +2256,12 @@ void AppFrame() {
     ImGui::PopStyleVar(3);
 }
 
-void AppAfterFrame() {}
+void AppAfterFrame() {
+    if (g->fontsDirty) {  // fonts can only change between frames
+        g->fontsDirty = false;
+        applyFonts();
+    }
+}
 
 void AppShutdown() {
     saveSettingsIfChanged();

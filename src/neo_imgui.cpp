@@ -12,6 +12,9 @@
 #include <cstring>
 #include <memory>
 #include <unordered_map>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <type_traits>
 #include <vector>
 
@@ -35,7 +38,7 @@ struct Context {
     // Markdown widgets: cached layouts and the one active selection.
     struct TextCache {
         std::string text;
-        float width = 0, size = 0;
+        float width = 0, size = 0, spacing = 0, codeScale = 0;
         bool markdown = true;
         std::uint32_t color = 0;
         int lastFrame = 0;
@@ -150,15 +153,15 @@ void applyImGuiStyle(const Theme& t) {
     c[ImGuiCol_Border] = v(t.border);
     c[ImGuiCol_BorderShadow] = v(t.shadow.withAlpha(0));
     c[ImGuiCol_FrameBg] = v(t.surface);
-    c[ImGuiCol_FrameBgHovered] = v(t.surface.mix(t.primary, 0.2f));
-    c[ImGuiCol_FrameBgActive] = v(t.surface.mix(t.primary, 0.4f));
+    c[ImGuiCol_FrameBgHovered] = v(t.surface.mix(t.highlight, 0.2f));
+    c[ImGuiCol_FrameBgActive] = v(t.surface.mix(t.highlight, 0.4f));
     c[ImGuiCol_TitleBg] = v(t.surface);
-    c[ImGuiCol_TitleBgActive] = v(t.surface.mix(t.primary, 0.35f));
+    c[ImGuiCol_TitleBgActive] = v(t.surface.mix(t.highlight, 0.35f));
     c[ImGuiCol_TitleBgCollapsed] = v(t.surface);
     c[ImGuiCol_MenuBarBg] = v(t.surface);
     c[ImGuiCol_ScrollbarBg] = v(t.background);
     c[ImGuiCol_ScrollbarGrab] = v(t.border);
-    c[ImGuiCol_ScrollbarGrabHovered] = v(t.border.mix(t.primary, 0.4f));
+    c[ImGuiCol_ScrollbarGrabHovered] = v(t.border.mix(t.highlight, 0.4f));
     c[ImGuiCol_ScrollbarGrabActive] = v(t.primary);
     c[ImGuiCol_CheckMark] = v(readableText(t, t.primary));
     // The grab sits under the slider's value text, so it must be a fill that
@@ -168,11 +171,11 @@ void applyImGuiStyle(const Theme& t) {
     // Native ImGui widgets use a single text color, so keep their fills
     // close to the surface for readable text in both light and dark themes.
     c[ImGuiCol_Button] = v(t.surface);
-    c[ImGuiCol_ButtonHovered] = v(t.surface.mix(t.primary, 0.3f));
-    c[ImGuiCol_ButtonActive] = v(t.surface.mix(t.primary, 0.55f));
-    c[ImGuiCol_Header] = v(t.surface.mix(t.primary, 0.3f));
-    c[ImGuiCol_HeaderHovered] = v(t.surface.mix(t.primary, 0.45f));
-    c[ImGuiCol_HeaderActive] = v(t.surface.mix(t.primary, 0.6f));
+    c[ImGuiCol_ButtonHovered] = v(t.surface.mix(t.highlight, 0.3f));
+    c[ImGuiCol_ButtonActive] = v(t.surface.mix(t.highlight, 0.55f));
+    c[ImGuiCol_Header] = v(t.surface.mix(t.highlight, 0.3f));
+    c[ImGuiCol_HeaderHovered] = v(t.surface.mix(t.highlight, 0.45f));
+    c[ImGuiCol_HeaderActive] = v(t.surface.mix(t.highlight, 0.6f));
     c[ImGuiCol_Separator] = v(t.border);
     c[ImGuiCol_SeparatorHovered] = v(t.primary);
     c[ImGuiCol_SeparatorActive] = v(t.primary);
@@ -180,11 +183,11 @@ void applyImGuiStyle(const Theme& t) {
     c[ImGuiCol_ResizeGripHovered] = v(t.primary);
     c[ImGuiCol_ResizeGripActive] = v(t.primary);
     c[ImGuiCol_Tab] = v(t.surface);
-    c[ImGuiCol_TabHovered] = v(t.surface.mix(t.primary, 0.45f));
-    c[ImGuiCol_TabSelected] = v(t.surface.mix(t.primary, 0.6f));
+    c[ImGuiCol_TabHovered] = v(t.surface.mix(t.highlight, 0.45f));
+    c[ImGuiCol_TabSelected] = v(t.surface.mix(t.highlight, 0.6f));
     c[ImGuiCol_PlotLines] = v(t.text);
     c[ImGuiCol_PlotHistogram] = v(t.primary);
-    c[ImGuiCol_TableHeaderBg] = v(t.surface.mix(t.primary, 0.3f));
+    c[ImGuiCol_TableHeaderBg] = v(t.surface.mix(t.highlight, 0.3f));
     c[ImGuiCol_TableBorderStrong] = v(t.border);
     c[ImGuiCol_TableBorderLight] = v(t.border.withAlpha(90));
     c[ImGuiCol_TextSelectedBg] = v(t.primary.withAlpha(150));
@@ -192,7 +195,7 @@ void applyImGuiStyle(const Theme& t) {
     c[ImGuiCol_InputTextCursor] = v(t.text);
     c[ImGuiCol_TabSelectedOverline] = v(t.border);
     c[ImGuiCol_TabDimmed] = v(t.surface);
-    c[ImGuiCol_TabDimmedSelected] = v(t.surface.mix(t.primary, 0.4f));
+    c[ImGuiCol_TabDimmedSelected] = v(t.surface.mix(t.highlight, 0.4f));
     c[ImGuiCol_TabDimmedSelectedOverline] = v(t.border);
     c[ImGuiCol_PlotLinesHovered] = v(t.primary);
     c[ImGuiCol_PlotHistogramHovered] = v(t.primary.darken(0.15f));
@@ -330,7 +333,8 @@ void ImGuiPainter::popClip() { dl_->PopClipRect(); }
 
 void SetTheme(const Theme& theme) {
     ctx().theme = theme;
-    applyImGuiStyle(theme);
+    if (theme.highlight.a == 0) ctx().theme.highlight = theme.primary;  // themes that don't set it
+    applyImGuiStyle(ctx().theme);
 }
 
 const Theme& GetTheme() { return ctx().theme; }
@@ -346,56 +350,151 @@ void SetFonts(const FontSet& fonts) {
 }
 
 #ifdef _WIN32
-FontSet LoadWindowsFonts() {
-    ImGuiIO& io = ImGui::GetIO();
+namespace {
+std::string windowsFontDir() {
     const char* windir = std::getenv("WINDIR");
-    std::string dir = std::string(windir ? windir : "C:\\Windows") + "\\Fonts\\";
+    return std::string(windir ? windir : "C:\\Windows") + "\\Fonts\\";
+}
+bool fileExists(const std::string& path) {
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+        std::fclose(f);
+        return true;
+    }
+    return false;
+}
+}  // namespace
+
+FontSet LoadWindowsFonts(const FontFiles& files) {
+    ImGuiIO& io = ImGui::GetIO();
+    std::string dir = windowsFontDir();
     // Fallback fonts are read once and shared by every font they're merged into.
     struct Blob {
         std::vector<char> data;
     };
     static std::vector<std::unique_ptr<Blob>> blobs;
-    auto read = [&](const char* name) -> Blob* {
-        FILE* f = std::fopen((dir + name).c_str(), "rb");
-        if (!f) return nullptr;
-        auto b = std::make_unique<Blob>();
-        std::fseek(f, 0, SEEK_END);
-        long n = std::ftell(f);
-        std::fseek(f, 0, SEEK_SET);
-        b->data.resize(n > 0 ? static_cast<size_t>(n) : 0);
-        size_t got = b->data.empty() ? 0 : std::fread(b->data.data(), 1, b->data.size(), f);
-        std::fclose(f);
-        if (got != b->data.size() || got == 0) return nullptr;
-        blobs.push_back(std::move(b));
-        return blobs.back().get();
-    };
-    std::vector<Blob*> fallbacks;
-    for (const char* name : {"seguisym.ttf", "seguiemj.ttf", "msyh.ttc", "YuGothR.ttc", "malgun.ttf"})
-        if (Blob* b = read(name)) fallbacks.push_back(b);
-    auto load = [&](const char* name) -> ImFont* {
-        FILE* f = std::fopen((dir + name).c_str(), "rb");
-        if (!f) return nullptr;
-        std::fclose(f);
-        ImFont* font = io.Fonts->AddFontFromFileTTF((dir + name).c_str());
-        for (Blob* b : fallbacks) {
+    static bool blobsRead = false;
+    if (!blobsRead) {
+        blobsRead = true;
+        for (const char* name : {"seguisym.ttf", "seguiemj.ttf", "msyh.ttc", "YuGothR.ttc", "malgun.ttf"}) {
+            FILE* f = std::fopen((dir + name).c_str(), "rb");
+            if (!f) continue;
+            auto b = std::make_unique<Blob>();
+            std::fseek(f, 0, SEEK_END);
+            long n = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            b->data.resize(n > 0 ? static_cast<size_t>(n) : 0);
+            size_t got = b->data.empty() ? 0 : std::fread(b->data.data(), 1, b->data.size(), f);
+            std::fclose(f);
+            if (got == b->data.size() && got > 0) blobs.push_back(std::move(b));
+        }
+    }
+    // Fonts from an earlier call are replaced.
+    static std::vector<ImFont*> loaded;
+    std::vector<ImFont*> previous;
+    previous.swap(loaded);
+    auto load = [&](const std::string& chosen, const char* fallback) -> ImFont* {
+        std::string path = !chosen.empty() && fileExists(chosen) ? chosen : dir + fallback;
+        if (!fileExists(path)) return nullptr;
+        ImFont* font = io.Fonts->AddFontFromFileTTF(path.c_str());
+        if (!font) return nullptr;
+        for (const auto& b : blobs) {
             ImFontConfig cfg;
             cfg.MergeMode = true;
             cfg.FontDataOwnedByAtlas = false;
             io.Fonts->AddFontFromMemoryTTF(b->data.data(), static_cast<int>(b->data.size()), 0.0f, &cfg);
         }
+        loaded.push_back(font);
         return font;
     };
     FontSet s;
-    s.body = load("segoeuib.ttf");
-    s.heading = load("seguibl.ttf");
-    s.text = load("segoeui.ttf");
-    s.textBold = load("seguisb.ttf");  // semibold reads better than bold in running text
-    s.textItalic = load("segoeuii.ttf");
-    s.textBoldItalic = load("seguisbi.ttf");
-    s.mono = load("consola.ttf");
+    s.body = load(files.body, "segoeuib.ttf");
+    s.heading = load(files.heading, "seguibl.ttf");
+    s.text = load(files.text, "segoeui.ttf");
+    s.textBold = load(files.textBold, "seguisb.ttf");  // semibold reads better than bold in running text
+    s.textItalic = load(files.textItalic, "segoeuii.ttf");
+    s.textBoldItalic = load(files.textBoldItalic, "seguisbi.ttf");
+    s.mono = load(files.mono, "consola.ttf");
     if (!s.heading) s.heading = s.body;
+    io.FontDefault = s.body;
     SetFonts(s);
+    for (ImFont* f : previous) io.Fonts->RemoveFont(f);
     return s;
+}
+
+std::vector<FontFamily> ListWindowsFonts() {
+    // Installed fonts are listed in the registry as "Name Style (TrueType)" = file,
+    // machine-wide (file names in Windows\Fonts) and per user (full paths).
+    static const char* const kStyles[] = {
+        "Semibold Italic", "SemiBold Italic", "Semilight Italic", "SemiLight Italic", "Bold Italic", "Bold Oblique",
+        "Light Italic", "Black Italic", "ExtraBold Italic", "Medium Italic", "Thin Italic", "Semibold", "SemiBold",
+        "Semilight", "SemiLight", "ExtraLight", "ExtraBold", "Bold", "Light", "Black", "Medium", "Thin", "Heavy",
+        "Italic", "Oblique", "Regular"};
+    std::vector<FontFamily> out;
+    std::string dir = windowsFontDir();
+    auto add = [&](HKEY root) {
+        HKEY key;
+        if (::RegOpenKeyExW(root, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", 0, KEY_READ, &key) != ERROR_SUCCESS)
+            return;
+        for (DWORD i = 0;; ++i) {
+            wchar_t name[512], data[1024];
+            DWORD nameLen = 512, dataLen = sizeof data, type = 0;
+            LONG r = ::RegEnumValueW(key, i, name, &nameLen, nullptr, &type, reinterpret_cast<BYTE*>(data), &dataLen);
+            if (r == ERROR_NO_MORE_ITEMS) break;
+            if (r != ERROR_SUCCESS || type != REG_SZ) continue;
+            auto utf8 = [](const wchar_t* w) {
+                int n = ::WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+                std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
+                ::WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+                return s;
+            };
+            std::string label = utf8(name), file = utf8(data);
+            std::string lower = file;
+            for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            bool scalable = lower.size() > 4 && (lower.compare(lower.size() - 4, 4, ".ttf") == 0 ||
+                                                 lower.compare(lower.size() - 4, 4, ".otf") == 0 ||
+                                                 lower.compare(lower.size() - 4, 4, ".ttc") == 0);
+            if (!scalable) continue;  // .fon bitmap fonts can't be scaled
+            size_t paren = label.rfind(" (");
+            if (paren != std::string::npos) label.erase(paren);
+            size_t amp = label.find(" & ");  // collections: "Cambria & Cambria Math" -> the first face
+            if (amp != std::string::npos) label.erase(amp);
+            std::string style = "Regular", family = label;
+            for (const char* s : kStyles) {
+                size_t n = std::strlen(s);
+                if (label.size() > n + 1 && label.compare(label.size() - n, n, s) == 0 && label[label.size() - n - 1] == ' ') {
+                    style = s;
+                    family = label.substr(0, label.size() - n - 1);
+                    break;
+                }
+            }
+            while (!family.empty() && family.back() == ' ') family.pop_back();
+            if (family.empty()) continue;
+            std::string path = file.find('\\') == std::string::npos ? dir + file : file;
+            auto it = std::find_if(out.begin(), out.end(), [&](const FontFamily& f) { return f.name == family; });
+            if (it == out.end()) {
+                out.push_back({family, {}, {}});
+                it = out.end() - 1;
+            }
+            if (std::find(it->styles.begin(), it->styles.end(), style) == it->styles.end()) {
+                it->styles.push_back(style);
+                it->paths.push_back(path);
+            }
+        }
+        ::RegCloseKey(key);
+    };
+    add(HKEY_LOCAL_MACHINE);
+    add(HKEY_CURRENT_USER);
+    std::sort(out.begin(), out.end(), [](const FontFamily& a, const FontFamily& b) { return a.name < b.name; });
+    return out;
+}
+
+std::string FontFamily::path(const std::vector<std::string>& wanted) const {
+    for (const std::string& w : wanted)
+        for (size_t i = 0; i < styles.size(); ++i)
+            if (styles[i] == w) return paths[i];
+    for (size_t i = 0; i < styles.size(); ++i)
+        if (styles[i] == "Regular") return paths[i];
+    return paths.empty() ? std::string() : paths[0];
 }
 #endif
 
@@ -751,7 +850,9 @@ std::string Markdown(const char* id, const std::string& text, float width, const
     std::uint32_t colorKey = ToImU32(style.color.a ? style.color : t.text);
     Context::TextCache& tc = c.texts[wid];
     if (tc.lastFrame == 0 || tc.text != text || tc.width != width || tc.size != size || tc.markdown != style.markdown ||
-        tc.color != colorKey) {
+        tc.color != colorKey || tc.spacing != style.lineSpacing || tc.codeScale != style.codeScale) {
+        tc.spacing = style.lineSpacing;
+        tc.codeScale = style.codeScale;
         tc.rt = layoutMarkdown(p, t, text, width, style);
         tc.text = text;
         tc.width = width;

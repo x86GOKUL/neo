@@ -26,6 +26,7 @@ struct Info {
     double outputBytes = 0;   // output head + final norm (on the GPU with all layers)
     double inputBytes = 0;    // token embedding: llama.cpp keeps it in system RAM
     bool tiedOutput = false;  // no separate output head: the embedding is copied to the GPU
+    int layersListed = 0;     // layers with tensors in this file (fewer than layers in a split model's part)
     bool ok = false;
 };
 

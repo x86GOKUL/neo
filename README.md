@@ -1,4 +1,4 @@
-# Neo
+﻿# Neo
 
 Neo-brutalist widgets for C++ GUIs: thick borders, hard offset shadows, flat loud colors,
 and a press animation where widgets slide onto their shadow.
@@ -118,6 +118,12 @@ Milestone 4, polish:
 - **AMD/Intel (Vulkan):** tested on a Radeon 780M (104 tok/s with Qwen2.5 0.5B). Its driver
   crashed on llama.cpp's cooperative-matrix shaders, so when a Vulkan load dies, the app
   retries once without them (`GGML_VK_DISABLE_COOPMAT`) and remembers that.
+- **Delete models:** DELETE above the model list (or right-click a model) moves it to the
+  Recycle Bin after you confirm, all parts of a split model included. A loaded model can't
+  be deleted. Right-click also has SHOW IN FOLDER.
+- **FONTS:** pick any installed font for the interface, headings, chat text and code, with
+  live preview. Interface size, chat text size, line spacing and code size are adjustable.
+  Everything is saved; RESET TO DEFAULT goes back to Segoe UI and Consolas.
 
 Not done yet: emoji are drawn in one color (color emoji need FreeType); Intel GPUs and the
 update swap haven't run on real hardware here; the fit overhead was measured on one NVIDIA
@@ -134,12 +140,12 @@ build\brute_llm.exe              # --dark, --autoload (load the first model at s
 **Installing (once released):**
 
 ```powershell
-scoop bucket add brute https://github.com/<you>/scoop-bucket
+scoop bucket add brute https://github.com/x86GOKUL/scoop-bucket
 scoop install brute-llm
 ```
 
 ```powershell
-winget install Gokulkumar.BRUTE-LLM
+winget install x86GOKUL.BRUTE-LLM
 ```
 
 Or download the zip from the releases page and unpack it anywhere. The .exe isn't code-signed
@@ -152,7 +158,7 @@ settings live in Scoop's persist folder, so updates keep them.
 1. Set the version in `apps/brute_llm/VERSION`, then run
    `tools\package_llm.ps1`. It writes `dist\BRUTE-LLM-<version>-win-x64.zip`.
 2. Create a GitHub release tagged `v<version>` and upload that zip.
-3. Run `tools\make_manifests.ps1 -GitHub <you>/<repo> -License <license> -Publisher "<name>"`.
+3. Run `tools\make_manifests.ps1 -GitHub <you>/<repo> -Publisher "<name>"` (license: Apache-2.0).
    It writes manifests pinned to the zip's SHA-256 into `dist\manifests\`.
 4. **Scoop:** commit `scoop\brute-llm.json` to your bucket repo (a GitHub repo named, say,
    `scoop-bucket`, with the file in a `bucket\` folder). After that, its `checkver` and
@@ -203,7 +209,7 @@ libraries beyond the Windows SDK.
   capacity), voltage, cycles. Temperatures: every ACPI thermal zone and every SSD/NVMe sensor.
 - **Tray icon and alerts:** the tray tooltip shows CPU, RAM, GPU and temperature. Minimizing
   hides the window to the tray (click the icon to bring it back, right-click for Show / Exit).
-  A Windows notification fires for thermal >= 85 °C, battery <= 20 % unplugged, RAM >= 92 %,
+  A Windows notification fires for thermal >= 85 Â°C, battery <= 20 % unplugged, RAM >= 92 %,
   or CPU >= 90 % for 30 seconds, once per crossing. Logging and alerts keep running while hidden.
 - **Other:** refresh every 0.5, 1 or 2 seconds, pause, uptime, dark theme.
   Keys: `Ctrl+F` search, `Up/Down` select, `Del` end task, `G` group, `P` pause, `S` sensors, `L` log, `M` mini.
@@ -273,9 +279,15 @@ Available: `Button`, `Checkbox`, `RadioButton`, `Toggle`, `SliderFloat`, `Slider
 
 ```cpp
 ui::LoadWindowsFonts();   // Windows: Segoe UI + Consolas, with emoji and CJK merged in
-// or: ui::SetFonts(ui::FontSet{body, heading, text, textBold, textItalic, textBoldItalic, mono});
+// or any files (empty = default); call between frames to change fonts at run time:
+ui::FontFiles files;
+files.text = "C:\\Windows\\Fonts\\georgia.ttf";
+ui::LoadWindowsFonts(files);
+std::vector<ui::FontFamily> fonts = ui::ListWindowsFonts();  // installed families and styles
+// or bring your own: ui::SetFonts(ui::FontSet{body, heading, text, textBold, textItalic, textBoldItalic, mono});
 
-std::string link = ui::Markdown("##reply", text, width);  // returns a clicked link, or ""
+neo::TextStyle style;     // size, lineSpacing (1.45), codeScale (0.92), color, markdown
+std::string link = ui::Markdown("##reply", text, width, style);  // returns a clicked link, or ""
 ```
 
 `Markdown` handles what chat models write: headings, **bold**, *italic*, ~~strike~~, `code`,
@@ -357,3 +369,8 @@ building its own copy.
   and draws emoji in one color. Right-to-left scripts and complex shaping (such as Devanagari
   conjuncts) aren't supported, as in ImGui itself.
 - Tested with Dear ImGui 1.93.1 and MinGW-w64 GCC 15.2 on Windows 11.
+
+## License
+
+Apache License 2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE). Dear ImGui is MIT-licensed
+(`third_party/imgui/LICENSE.txt`); release zips include both licenses.

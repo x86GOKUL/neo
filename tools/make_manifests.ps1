@@ -1,7 +1,7 @@
 # Writes Scoop and winget manifests for a BRUTE//LLM release zip.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\package_llm.ps1
-#   powershell -ExecutionPolicy Bypass -File tools\make_manifests.ps1 -GitHub you/brute-llm -License MIT
+#   powershell -ExecutionPolicy Bypass -File tools\make_manifests.ps1 -GitHub you/brute-llm
 #
 # Upload dist\BRUTE-LLM-<version>-win-x64.zip to a GitHub release tagged
 # v<version> first: both manifests point at that download and pin its SHA-256.
@@ -11,7 +11,7 @@
 
 param(
     [Parameter(Mandatory = $true)][string]$GitHub,   # owner/repo hosting the releases
-    [Parameter(Mandatory = $true)][string]$License,  # e.g. MIT (SPDX id), or Proprietary
+    [string]$License = 'Apache-2.0',                  # SPDX id
     [string]$Publisher = '',                          # shown in winget; default: the GitHub owner
     [string]$Version = '',
     [string]$Root = ''

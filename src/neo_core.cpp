@@ -116,26 +116,30 @@ Theme Theme::light() {
     t.danger = Color::hex(0xFF5C5C);
     t.track = Color::hex(0xEDE3CF);
     t.disabled = Color::hex(0xD4D4D4);
+    t.highlight = t.primary;  // pale yellow on white
     return t;
 }
 
 Theme Theme::dark() {
     Theme t;
-    t.background = Color::hex(0x161616);
-    t.surface = Color::hex(0x262626);
-    t.text = Color::hex(0xF5F5F5);
-    t.textMuted = Color::hex(0xA3A3A3);
+    // The light theme inverted: warm espresso instead of cream, cream ink instead of
+    // black, so the loud fills and violet shadows pop the way they do on paper.
+    t.background = Color::hex(0x17130F);
+    t.surface = Color::hex(0x272019);
+    t.text = Color::hex(0xFFF4E0);
+    t.textMuted = Color::hex(0xCDBFA8);
     t.textOnFill = Color::hex(0x000000);
-    t.border = Color::hex(0xF5F5F5);
-    t.shadow = Color::hex(0x7C5CFF);  // colored shadow: white glares on near-black
+    t.border = Color::hex(0xFFF4E0);
+    t.shadow = Color::hex(0x8566FF);  // colored shadow: black vanishes, white glares
     t.primary = Color::hex(0xFFD23F);
     t.secondary = Color::hex(0x74B9FF);
     t.accent = Color::hex(0xFF6B9D);
     t.success = Color::hex(0x7BE495);
     t.warning = Color::hex(0xFFA552);
     t.danger = Color::hex(0xFF5C5C);
-    t.track = Color::hex(0x3A3A3A);
-    t.disabled = Color::hex(0x4A4A4A);
+    t.track = Color::hex(0x3D342A);
+    t.disabled = Color::hex(0x4B4137);
+    t.highlight = t.shadow;  // yellow mixed into dark turns olive; violet stays rich
     return t;
 }
 

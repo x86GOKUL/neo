@@ -17,6 +17,7 @@
 
 #include <cmath>
 #include <string>
+#include <vector>
 
 #include "imgui.h"
 #include "neo/neo_core.h"
@@ -80,9 +81,23 @@ ImFont* GetFont(FontRole role);
 // Loads Windows' own fonts for every role: Segoe UI (bold for the UI, black
 // for headings, regular/bold/italic for reading) and Consolas for code, with
 // symbol, emoji and Chinese/Japanese fallbacks merged in (each file read once).
-// Call after ImGui::CreateContext and before the first frame. Returns the set
-// it also passed to SetFonts.
-FontSet LoadWindowsFonts();
+// Call after ImGui::CreateContext, outside a frame (before the first one, or
+// between frames to change fonts: the previous set is removed). Empty entries
+// in `files` use the defaults. Returns the set it also passed to SetFonts.
+struct FontFiles {
+    std::string body, heading, text, textBold, textItalic, textBoldItalic, mono;  // full paths
+};
+FontSet LoadWindowsFonts(const FontFiles& files = {});
+
+// Installed font families (scalable ones), from the registry, sorted by name.
+struct FontFamily {
+    std::string name;                 // "Segoe UI"
+    std::vector<std::string> styles;  // "Regular", "Bold", "Italic", "Semibold"...
+    std::vector<std::string> paths;   // file for each style
+    // File for the first style of `wanted` the family has, else Regular, else any.
+    std::string path(const std::vector<std::string>& wanted) const;
+};
+std::vector<FontFamily> ListWindowsFonts();
 #endif
 
 // Like ImGui::BeginDisabled, but neo widgets also switch to their disabled look.

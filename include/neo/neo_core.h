@@ -79,6 +79,7 @@ struct Theme {
     Color danger;
     Color track;       // empty part of sliders, toggles, progress bars
     Color disabled;    // fill of disabled widgets
+    Color highlight;   // tint for hover, selection and title bars, mixed into surface
 
     // Sizes, in pixels
     float borderWidth = 3.0f;

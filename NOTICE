@@ -1,0 +1,11 @@
+Neo and the BRUTE apps (BRUTE//BEAT, BRUTE//SYS, BRUTE//LLM)
+Copyright 2026 Gokul kumar
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes Dear ImGui (https://github.com/ocornut/imgui),
+Copyright (c) 2014-2026 Omar Cornut, under the MIT License
+(third_party/imgui/LICENSE.txt).
+
+BRUTE//LLM downloads llama.cpp (https://github.com/ggml-org/llama.cpp,
+MIT License) at first run; it is not part of this distribution.

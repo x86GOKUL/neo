@@ -1,4 +1,5 @@
 // Tests for BRUTE//LLM's protocol helpers (no server or model needed).
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -78,6 +79,27 @@ static void testGgufAndFit() {
     CHECK(fm.verdict == gguf::Fit::Partial && fm.expertsOnCpu && fm.gpuBytes < 3 * GB);
     CHECK(!gguf::estimate(moe, 17.3 * GB, 8192, 7.5 * GB, 8 * GB).expertsOnCpu);  // not enough RAM for them
 
+    // One header judges every file of a repo: the first part of a split model lists
+    // half the layers, and other quantizations are bigger or smaller.
+    gguf::Info half = moe;
+    half.layers = 40;
+    half.layersListed = 20;
+    half.layerBytes = 8.25 * GB;
+    half.expertBytes = 7.75 * GB;
+    double whole = gguf::gpuBytesFor(moe, 17.3 * GB, 8192, 99, false);
+    double fromHalf = gguf::gpuBytesFor(half, 17.3 * GB, 8192, 99, false);
+    CHECK(std::fabs(fromHalf - whole) < 0.02 * whole);
+    double bigger = gguf::gpuBytesFor(moe, 34.6 * GB, 8192, 99, false);  // a quant twice the size
+    CHECK(bigger > 1.8 * whole);
+    // A 35B MoE at 21 GB doesn't fit an 8 GB GPU whole.
+    CHECK(gguf::estimate(half, 21 * GB, 8192, 7.5 * GB, 12 * GB).verdict != gguf::Fit::Fits);
+
+    // Add-ons in a repo aren't models to run.
+    CHECK(hf::isAddOn("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf") && hf::isAddOn("MTP/mtp-Qwen4-35B-A3B-BF16.gguf"));
+    CHECK(hf::isAddOn("mmproj-F16.gguf") && hf::isAddOn("imatrix_unsloth.gguf") && hf::isAddOn("draft/model-Q8_0.gguf"));
+    CHECK(!hf::isAddOn("UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"));
+    CHECK(!hf::isAddOn("Qwen3.6-35B-A3B-MTP-Q4_K_M.gguf"));  // a full model that carries MTP layers
+
     // The real downloaded test model, if present (calibration: 28 KB/token measured).
     gguf::Info q;
     if (gguf::readFile(L"D:\\Neo\\models\\qwen2.5-1.5b-instruct-q4_k_m.gguf", q)) {
@@ -115,6 +137,8 @@ static void testGgufAndFit() {
 
     CHECK(gguf::quantOf("Llama-3.1-8B-Instruct-Q4_K_M.gguf") == "Q4_K_M");
     CHECK(gguf::quantOf("model-IQ3_XS.gguf") == "IQ3_XS");
+    CHECK(gguf::quantOf("UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf") == "Q2_K_XL");
+    CHECK(gguf::quantOf("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf") == "Q8_K_XL");
     CHECK(gguf::quantOf("gemma-bf16.gguf") == "BF16");
     CHECK(gguf::quantOf("qwen2.5-1.5b-instruct-q8_0.gguf") == "Q8_0");
     int part = 0, count = 0;

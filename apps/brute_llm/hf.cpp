@@ -251,6 +251,19 @@ bool search(const std::string& query, std::vector<Repo>& out, std::string& error
     return true;
 }
 
+// GGUF files that go with a model but aren't one: vision projectors, speculative
+// decoding drafts and MTP heads, importance matrices.
+bool isAddOn(const std::string& path) {
+    std::string lower = path;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::string name = lower.substr(lower.find_last_of('/') + 1);
+    std::string folder = lower.find('/') == std::string::npos ? "" : lower.substr(0, lower.find('/'));
+    for (const char* word : {"mmproj", "imatrix", "draft", "eagle", "dflash"})
+        if (name.find(word) != std::string::npos) return true;
+    if (name.compare(0, 4, "mtp-") == 0 || name.compare(0, 4, "mtp_") == 0) return true;
+    return folder == "mtp" || folder == "draft" || folder == "drafts";
+}
+
 bool listFiles(const std::string& repo, std::vector<ModelFile>& out, std::string& error) {
     out.clear();
     std::string body;
@@ -265,7 +278,7 @@ bool listFiles(const std::string& repo, std::vector<ModelFile>& out, std::string
         std::string lower = name;
         for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (lower.size() < 5 || lower.compare(lower.size() - 5, 5, ".gguf") != 0) continue;
-        if (lower.find("mmproj") != std::string::npos) continue;  // vision projector, not a model
+        if (isAddOn(path)) continue;
         int part = 0, count = 0;
         std::string base;
         if (splitPart(path, part, count, base)) {

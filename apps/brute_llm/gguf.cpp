@@ -4,7 +4,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace gguf {
 namespace {
@@ -151,6 +153,7 @@ Parse parse(const std::uint8_t* data, std::size_t size, Info& out) {
     if (!r.short_) {
         bool known = true, hasOutput = false;
         double layers = 0, experts = 0, output = 0, input = 0;
+        std::vector<bool> seen;  // which blk.N appear
         for (std::uint64_t i = 0; i < tensorCount && !r.short_; ++i) {
             std::string name = r.str();
             std::uint32_t dims = r.get<std::uint32_t>();
@@ -163,6 +166,11 @@ Parse parse(const std::uint8_t* data, std::size_t size, Info& out) {
             if (bytes < 0) known = false;
             if (name.compare(0, 4, "blk.") == 0) {
                 layers += bytes;
+                long idx = std::strtol(name.c_str() + 4, nullptr, 10);
+                if (idx >= 0 && idx < 4096) {
+                    if (seen.size() <= static_cast<size_t>(idx)) seen.resize(static_cast<size_t>(idx) + 1);
+                    seen[static_cast<size_t>(idx)] = true;
+                }
                 if (name.find("_exps") != std::string::npos) experts += bytes;
             } else if (name.compare(0, 6, "output") == 0) {
                 output += bytes;
@@ -180,6 +188,7 @@ Parse parse(const std::uint8_t* data, std::size_t size, Info& out) {
             out.outputBytes = output;
             out.inputBytes = input;
             out.tiedOutput = !hasOutput;
+            out.layersListed = static_cast<int>(std::count(seen.begin(), seen.end(), true));
         }
     }
     if (kvHeadsScalar >= 0) out.kvHeadsTotal = static_cast<double>(kvHeadsScalar) * out.layers;
@@ -224,10 +233,19 @@ Parts partsOf(const Info& m, double weightBytes, int context) {
     // Weights: exact from the tensor table; without it, assume all of the file goes to the GPU.
     p.layers = weightBytes;
     if (m.tensors) {
-        p.layers = m.layerBytes;
-        p.output = m.outputBytes + (m.tiedOutput ? m.inputBytes : 0);  // tied: the embedding is copied up
-        p.input = m.inputBytes;                                        // stays in system RAM
-        p.experts = m.expertBytes;
+        // The table may describe another file than the one judged: the first part of
+        // a split model (only some layers listed), or another quantization of the
+        // same model (one header judges a whole repo). Fill in the missing layers
+        // from the average, then scale everything to this file's size.
+        double fill = m.layersListed > 0 && m.layersListed < m.layers ? static_cast<double>(m.layers) / m.layersListed : 1.0;
+        double layers = m.layerBytes * fill, experts = m.expertBytes * fill;
+        double onDisk = layers + m.outputBytes + m.inputBytes;
+        double r = weightBytes > 0 && onDisk > 0 ? weightBytes / onDisk : 1.0;
+        if (std::fabs(r - 1.0) < 0.03) r = 1.0;  // this very file: metadata makes up the rest
+        p.layers = layers * r;
+        p.experts = experts * r;
+        p.output = (m.outputBytes + (m.tiedOutput ? m.inputBytes : 0)) * r;  // tied: the embedding is copied up
+        p.input = m.inputBytes * r;                                        // stays in system RAM
     }
     // Runtime and working buffers, measured with llama.cpp b13171 (CUDA, RTX 4060):
     // all on the GPU, about 90 MiB + 56 KiB per embedding dim + 1 KiB per context token.
@@ -306,7 +324,7 @@ const char* verdictText(Fit::Verdict v) {
 
 std::string quantOf(const std::string& fileName) {
     static const char* const kQuants[] = {
-        "IQ2_XXS", "IQ3_XXS", "Q3_K_XL", "Q4_K_XL", "IQ1_S", "IQ1_M", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XS",
+        "IQ2_XXS", "IQ3_XXS", "Q2_K_XL", "Q3_K_XL", "Q4_K_XL", "Q5_K_XL", "Q6_K_XL", "Q8_K_XL", "IQ1_S", "IQ1_M", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XS",
         "IQ3_S", "IQ3_M", "IQ4_XS", "IQ4_NL", "Q2_K_L", "Q3_K_L", "Q3_K_M", "Q3_K_S", "Q4_K_L", "Q4_K_M",
         "Q4_K_S", "Q5_K_L", "Q5_K_M", "Q5_K_S", "Q6_K_L", "MXFP4", "Q2_K", "Q6_K", "Q4_0", "Q4_1", "Q5_0",
         "Q5_1", "Q8_0", "BF16", "F16", "F32"};
